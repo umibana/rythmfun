@@ -2,3 +2,5 @@
 /target/
 /src-tauri/gen/
 .DS_Store
+/tools/majdata-import/__pycache__/
+/tools/majdata-import/artwork-cache/*.exe
