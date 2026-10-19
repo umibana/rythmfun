@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-load-cards"
+description = "Enables the load_cards command without any pre-configured scope."
+commands.allow = ["load_cards"]
+
+[[permission]]
+identifier = "deny-load-cards"
+description = "Denies the load_cards command without any pre-configured scope."
+commands.deny = ["load_cards"]

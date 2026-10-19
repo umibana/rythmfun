@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-controller-snapshot"
+description = "Enables the controller_snapshot command without any pre-configured scope."
+commands.allow = ["controller_snapshot"]
+
+[[permission]]
+identifier = "deny-controller-snapshot"
+description = "Denies the controller_snapshot command without any pre-configured scope."
+commands.deny = ["controller_snapshot"]

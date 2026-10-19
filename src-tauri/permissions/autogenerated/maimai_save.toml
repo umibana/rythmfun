@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-maimai-save"
+description = "Enables the maimai_save command without any pre-configured scope."
+commands.allow = ["maimai_save"]
+
+[[permission]]
+identifier = "deny-maimai-save"
+description = "Denies the maimai_save command without any pre-configured scope."
+commands.deny = ["maimai_save"]

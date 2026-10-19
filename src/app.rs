@@ -633,6 +633,12 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
                 </select>
             </label>
             <p class="note">"Al conectar este control, el juego aparece primero en Home. Abrir otro juego pedirá confirmación."</p>
+            {move || g.with(|game| {
+                let name = game.name.to_ascii_lowercase();
+                let path = game.path.to_ascii_lowercase();
+                (name.contains("maimai") || path.contains("maimai") || path.contains("sinmai"))
+                    .then(|| view! { <MajdataTool g/> <crate::maimai::MaimaiTool g/> })
+            })}
             <div class="grid">
                 {text("Script antes", r"C:\juegos\antes.bat", |g| &g.pre, |g, v| g.pre = v)}
                 {text("Script después", r"C:\juegos\despues.bat", |g| &g.post, |g, v| g.post = v)}
@@ -658,6 +664,109 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
                     </select>
                 </label>
             </div>
+        </details>
+    }
+}
+
+#[component]
+fn MajdataTool(g: RwSignal<Game>) -> impl IntoView {
+    let inventory = RwSignal::new(None::<backend::MajdataInventory>);
+    let message = RwSignal::new(None::<(String, bool)>);
+    let busy = RwSignal::new(false);
+    let busy_label = RwSignal::new(String::new());
+    let output_details = RwSignal::new(None::<(String, String)>);
+
+    let refresh = move |_| {
+        if busy.get_untracked() { return; }
+        busy.set(true);
+        busy_label.set("Leyendo lista…".into());
+        message.set(Some(("Leyendo charts de C001…".into(), false)));
+        let path = g.with_untracked(|game| game.path.clone());
+        spawn_local(async move {
+            match backend::majdata_inventory(&path).await {
+                Ok(found) => {
+                    let total = found.songs.len();
+                    let bad_xml = found.warnings.len();
+                    inventory.set(Some(found));
+                    message.set(Some((format!("{total} canciones instaladas{}.",
+                        if bad_xml > 0 { format!(" · {bad_xml} Music.xml no se pudieron leer") } else { String::new() }), false)));
+                }
+                Err(error) => message.set(Some((error, true))),
+            }
+            busy.set(false);
+            busy_label.set(String::new());
+        });
+    };
+
+    let import = move |_| {
+        if busy.get_untracked() { return; }
+        busy.set(true);
+        busy_label.set("Importando…".into());
+        message.set(Some(("Importando ZIP de majdata… No cierres el launcher.".into(), false)));
+        let path = g.with_untracked(|game| game.path.clone());
+        spawn_local(async move {
+            match backend::import_majdata(&path).await {
+                Ok(result) => {
+                    let (output, is_error) = backend::summarize_majdata_import(result.exit_code, &result.stdout, &result.stderr);
+                    let report = result.report_path.as_ref().map(|path| format!("\nInforme: {path}")).unwrap_or_default();
+                    output_details.set(Some((result.stdout, result.stderr)));
+                    message.set(Some((format!("{output}{report}"), is_error)));
+                    if result.exit_code <= 1 {
+                        match backend::majdata_inventory(&path).await {
+                            Ok(found) => inventory.set(Some(found)),
+                            Err(error) => message.update(|value| {
+                                if let Some((text, _)) = value {
+                                    text.push_str(&format!("\nNo se pudo actualizar la lista: {error}"));
+                                }
+                            }),
+                        }
+                    }
+                }
+                Err(error) => message.set(Some((error, true))),
+            }
+            busy.set(false);
+            busy_label.set(String::new());
+        });
+    };
+
+    view! {
+        <details class="majdata-tool">
+            <summary>"Charts de maimai (majdata)"</summary>
+            <p>"Con el juego cerrado, copia los ZIP directamente en "<code>"Package\\majdata"</code>" y pulsa Importar. Se instalarán en "<code>"Package\\options\\C001"</code>". No extraigas los ZIP."</p>
+            <p class="note">"Los ZIP deben incluir maidata.txt y track.mp3, .wav o .ogg; bg.jpg/png/jpeg es opcional. El importador local usa Python y MaiChartManager de Modding-tools. Si la ruta del juego es un acceso directo, elige la carpeta Package cuando se solicite. Las portadas (512×512) y miniaturas (128×128) se preparan automáticamente al próximo inicio del juego y quedan guardadas en caché."</p>
+            {backend::is_tauri().then(|| view! {
+                <div class="actions">
+                    <button prop:disabled=move || busy.get() on:click=import>
+                        {move || if busy.get() { busy_label.get() } else { "Importar majdata".into() }}
+                    </button>
+                    <button prop:disabled=move || busy.get() on:click=refresh>"Ver canciones / actualizar lista"</button>
+                </div>
+            })}
+            {move || message.get().map(|(text, error)| view! {
+                <p class="note" class:error=error role="status" style="white-space: pre-wrap">{text}</p>
+            })}
+            {move || inventory.get().map(|found| view! {
+                <ul class="majdata-songs" style="max-height: 12rem; overflow-y: auto;">
+                    {found.songs.into_iter().map(|song| {
+                        let difficulties = song.difficulties.join(" · ");
+                        view! { <li><strong>{song.title}</strong>" · "{song.id}" · "{difficulties}</li> }
+                    }).collect_view()}
+                </ul>
+                {(!found.warnings.is_empty()).then(|| view! {
+                    <details>
+                        <summary>{format!("{} Music.xml con problemas", found.warnings.len())}</summary>
+                        <ul>{found.warnings.into_iter().map(|warning| view! { <li>{warning}</li> }).collect_view()}</ul>
+                    </details>
+                })}
+            })}
+            {move || output_details.get().map(|(stdout, stderr)| {
+                (!stdout.is_empty() || !stderr.is_empty()).then(|| view! {
+                    <details>
+                        <summary>"Detalles de importación"</summary>
+                        <pre class="raw">{format!("{}{}", stdout, if stderr.is_empty() { String::new() } else { format!("\n{stderr}") })}</pre>
+                    </details>
+                })
+            }).flatten()}
         </details>
     }
 }

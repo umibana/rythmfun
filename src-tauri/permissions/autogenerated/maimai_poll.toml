@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-maimai-poll"
+description = "Enables the maimai_poll command without any pre-configured scope."
+commands.allow = ["maimai_poll"]
+
+[[permission]]
+identifier = "deny-maimai-poll"
+description = "Denies the maimai_poll command without any pre-configured scope."
+commands.deny = ["maimai_poll"]

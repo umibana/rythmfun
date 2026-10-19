@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-maimai-open"
+description = "Enables the maimai_open command without any pre-configured scope."
+commands.allow = ["maimai_open"]
+
+[[permission]]
+identifier = "deny-maimai-open"
+description = "Denies the maimai_open command without any pre-configured scope."
+commands.deny = ["maimai_open"]

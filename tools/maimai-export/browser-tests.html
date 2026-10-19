@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>maimai exporter DOM verification</title>
+<h1>Verificación del parser en un navegador real</h1>
+<p>Fixtures sintéticas basadas en las estructuras públicas de DX NET; no sustituyen una captura autenticada.</p>
+<pre id="result">Ejecutando…</pre><script src="core.js"></script><script>
+const tests = [];
+function check(name, body) {
+  try { body(); tests.push(`PASS ${name}`); }
+  catch (error) { tests.push(`FAIL ${name}: ${error.message}`); }
+}
+function assert(value, message) { if (!value) throw new Error(message); }
+function fixture({ icons = ['fdxplus', 'applus', 'sssp'], percent = '100.5000%', type = 'dx', dx = '1,234 / 2,000' } = {}) {
+  return new DOMParser().parseFromString(`<div class="screw_block">maimai</div>
+  <div class="w_450 m_15 p_r f_0" id="${type}_123"><form>
+  <img src="/maimai-mobile/img/diff_master.png"><div class="music_name_block">Test &amp; Song</div>
+  <div class="music_score_block">${percent}</div><div class="music_score_block">${dx}</div>
+  ${icons.map(icon => `<img src="/maimai-mobile/img/music_icon_${icon}.png?ver=1">`).join('')}</form></div>`, 'text/html');
+}
+check('NET plus icon names and rank icon', () => {
+  const rows = MaimaiExport.parsePage(fixture(), 3);
+  assert(rows.length === 1 && rows[0].combo === 'app' && rows[0].sync === 'fsdp', JSON.stringify(rows));
+  assert(rows[0].dxScore === 1234 && rows[0].type === 'DX' && rows[0].title === 'Test & Song', JSON.stringify(rows));
+});
+check('STD type, placeholders, missing DX score', () => {
+  const row = MaimaiExport.parsePage(fixture({ type: 'sta', icons: ['back', 'back', 's'], dx: '' }), 3)[0];
+  assert(row.type === 'STD' && row.combo === '' && row.sync === '' && row.dxScore === null, JSON.stringify(row));
+});
+check('unplayed chart excluded', () => assert(MaimaiExport.parsePage(fixture({ percent: '―' }), 3).length === 0, 'unplayed row retained'));
+check('invalid percentage stops collection', () => {
+  let failed = false;
+  try { MaimaiExport.parsePage(fixture({ percent: '??%' }), 3); } catch { failed = true; }
+  assert(failed, 'malformed percentage accepted');
+});
+check('login page stops collection', () => {
+  let failed = false;
+  try { MaimaiExport.parsePage(new DOMParser().parseFromString('<form>Login</form>', 'text/html'), 0); } catch { failed = true; }
+  assert(failed, 'login accepted');
+});
+check('unknown combo icon stops collection', () => {
+  let failed = false;
+  try { MaimaiExport.parsePage(fixture({ icons: ['futurebadge'] }), 3); } catch { failed = true; }
+  assert(failed, 'unknown icon silently ignored');
+});
+document.getElementById('result').textContent = tests.join('\n') + `\n${tests.filter(t => t.startsWith('PASS')).length}/${tests.length} passed`;
+</script>

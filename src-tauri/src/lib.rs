@@ -1,7 +1,6 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
@@ -21,6 +20,11 @@ mod controller_profile;
 mod controller_usb;
 #[cfg(windows)]
 mod controller_hid;
+mod activity;
+#[cfg(windows)]
+mod instance;
+mod majdata;
+mod maimai;
 
 #[tauri::command]
 fn controller_snapshot(app: AppHandle) -> serde_json::Value {
@@ -254,16 +258,16 @@ fn play(app: &AppHandle, game: &Game) -> Result<(), String> {
     played.and(post)
 }
 
-static PLAYING: AtomicBool = AtomicBool::new(false);
-
 /// Resolves when the game has exited, so the UI knows the launcher is back.
 #[tauri::command]
 async fn launch(app: AppHandle, window: WebviewWindow, game: Game) -> Result<(), String> {
-    if PLAYING.swap(true, Ordering::SeqCst) {
-        return Err("Ya hay un juego en curso".into());
-    }
+    let activity = activity::APP_ACTIVITY
+        .try_acquire()
+        .ok_or_else(|| "Ya hay un juego o una importación en curso".to_string())?;
     let _ = window.set_always_on_top(false);
     let res = tauri::async_runtime::spawn_blocking(move || {
+        // Keep the reservation in the blocking task even if its async caller is dropped.
+        let _activity = activity;
         #[cfg(windows)]
         let controller = app.state::<controller::Controller>();
         #[cfg(windows)]
@@ -272,7 +276,6 @@ async fn launch(app: AppHandle, window: WebviewWindow, game: Game) -> Result<(),
     }).await.map_err(|e| e.to_string()).and_then(|r| r);
     let _ = window.set_always_on_top(load_prefs_file(window.app_handle()).always_on_top);
     let _ = window.set_focus();
-    PLAYING.store(false, Ordering::SeqCst);
     res
 }
 
@@ -288,7 +291,19 @@ async fn pick_game_path(app: AppHandle) -> Option<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Acquire before Tauri setup starts the USB reader. Keep the handle alive
+    // until the application exits, including while its controller is suspended.
+    #[cfg(windows)]
+    let _instance = match instance::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("No se pudo reservar la instancia del launcher: {error}");
+            return;
+        }
+    };
     tauri::Builder::default()
+        .manage(maimai::ExportState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -314,7 +329,13 @@ pub fn run() {
             load_wallpaper,
             save_wallpaper,
             launch,
-            pick_game_path
+            pick_game_path,
+            majdata::majdata_inventory,
+            majdata::import_majdata,
+            maimai::maimai_open,
+            maimai::maimai_poll,
+            maimai::maimai_submit,
+            maimai::maimai_save
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

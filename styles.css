@@ -454,3 +454,10 @@ kbd {
 @media (max-width: 600px) {
   .options .grid { grid-template-columns: minmax(0, 1fr); }
 }
+/* Account export lives with the existing per-game options. */
+.maimai-tool { margin: 1rem 0; padding: 1rem; border: 1px solid #ffffff30; border-radius: 12px; }
+.maimai-tool > summary { cursor: pointer; font-weight: 700; }
+.maimai-mode { display: flex; align-items: flex-start; gap: .75rem; margin: 1rem 0; }
+.maimai-mode input { width: auto; margin-top: .3rem; }
+.maimai-summary { padding: 1rem; margin: 1rem 0; background: #ffffff0b; border-radius: 8px; }
+.maimai-report { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }

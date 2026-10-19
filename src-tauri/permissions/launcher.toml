@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-launcher"
+description = "Local launcher operations, available only to the main window."
+commands.allow = [
+  "controller_snapshot", "load_games", "save_games", "load_cards", "save_cards",
+  "load_prefs", "save_prefs", "load_wallpaper", "save_wallpaper", "launch",
+  "pick_game_path", "majdata_inventory", "import_majdata",
+  "maimai_open", "maimai_poll", "maimai_save"
+]

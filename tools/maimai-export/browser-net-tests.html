@@ -1,0 +1,40 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><title>Pruebas de captura NET</title>
+<body><h1>Pruebas de captura NET</h1><pre id="result">Ejecutando…</pre>
+<script src="core.js"></script><script src="net-capture.js"></script><script>
+(async()=>{
+  const out=[],check=(ok,message)=>{if(!ok)throw new Error(message);out.push('OK '+message);};
+  const parse=html=>new DOMParser().parseFromString(html,'text/html');
+  const detail=`<main><div class="playlog_top_container">TRACK 03　2026/04/16 23:15</div><img src="https://maimaidx.jp/maimai-mobile/img/diff_remaster.png"><div class="playlog_remaster_container"><div class="basic_block break"><div class="music_lv_back playlog_level_icon">12+</div>Song</div><img src="https://maimaidx.jp/maimai-mobile/img/music_dx.png"><div class="playlog_achievement_txt">97<span>.6409%</span></div><div class="playlog_score_block"><img src="https://maimaidx.jp/maimai-mobile/img/playlog/deluxscore.png">1,609 / 1,938</div></div><table class="playlog_notes_detail"><tr><td>head</td></tr>${['tap','hold','slide','touch','break'].map(type=>`<tr><th><img src="https://maimaidx.jp/maimai-mobile/img/playlog/${type}.png"></th>${[1,2,3,4,5].map(n=>`<td>${n}</td>`).join('')}</tr>`).join('')}</table><div class="playlog_rating_detail_block">13278 <span>(+0)</span></div><div class="playlog_fl_block">29 <span>19</span></div><div class="playlog_score_block"><img src="https://maimaidx.jp/maimai-mobile/img/playlog/maxcombo.png">176/646</div></main>`;
+  const read=RythmMaimaiNet.historyDetail(parse(detail),'https://maimaidx.jp/maimai-mobile/record/playlogDetail/?idx=40%2C1776348946');
+  check(read.summary==='12+\nSong\n97.6409%\n1,609 / 1,938','detalle conserva título y logro sin confundir el nivel');
+  check(read.judgements.length===5&&read.judgements[3].type==='touch','cinco tipos de juicio');
+  check(read.rating==='13278 (+0)'&&read.fastLate==='29 19','rating y Fast/Late desde documentos sin renderizar');
+  const cards=parse('<div class="see_through_block collection_setting_block"><div class="f_14 break">Partner</div><img src="/maimai-mobile/img/Partner/a.png"></div><div class="see_through_block"><div class="f_14 break">Locked</div><img class="collection_lock_img"></div>');
+  const items=RythmMaimaiNet.collection(cards).items;
+  check(items.length===2&&items[0].selected&&items[1].locked,'colección distingue selección y bloqueo');
+  const seen=[];
+  const home='<div class="name_block">Name</div><div class="rating_block">13278</div>';
+  const score='<div class="w_450 m_15 p_r f_0" id="music_dx_1"><div class="music_name_block">Song</div><div class="music_score_block">97.6409%</div><div class="music_score_block">1,609 / 1,938</div></div>';
+  const transport=async url=>{seen.push(url);return parse(url.includes('/home/')?home:score);};
+  const capture=await RythmMaimaiNet.capture({fetchPage:transport});
+  check(capture.rows.length===5&&seen.length===6,'captura scores visita las cinco dificultades');
+  let rejected=false;try{await RythmMaimaiNet.capture({signal:{aborted:true},fetchPage:transport});}catch{rejected=true;}
+  check(rejected,'cancelación detiene la captura antes de pedir otra página');
+  const fullTransport=async url=>{
+    const path=new URL(url).pathname;
+    if(path==='/maimai-mobile/home/')return parse(home);
+    if(path.includes('musicGenre/search'))return parse(score);
+    if(path==='/maimai-mobile/playerData/')return parse(home+' 累計プレイ回数：466回');
+    if(path.includes('eventCharacter')||path.includes('/character/'))return parse('<div class="town_block"><div class="t_c f_15 f_b">Area</div><div class="see_through_block"><div class="p_t_10 p_b_5 f_15 break">Character</div><div class="collection_chara_lv_block">Lv10</div></div></div>');
+    if(path.includes('/trophy/'))return parse('<div class="see_through_block"><div><div class="trophy_inner_block">Title</div></div></div>');
+    if(path.includes('updateUserOption'))return parse('<select name="noteSpeed"><option value="24" selected>7.00</option></select>');
+    if(path.includes('totalDeluxeScore'))return parse('あなたの現在のトータルでらっくスコア 707,714 全国ランキング');
+    if(path.includes('playlogDetail'))return parse(detail);
+    if(path==='/maimai-mobile/record/')return parse('<form action="https://maimaidx.jp/maimai-mobile/record/playlogDetail/"><input name="idx" value="40,1776348946" type="hidden"><button>Detail</button></form>');
+    return cards;
+  };
+  const full=await RythmMaimaiNet.capture({fullProfile:true,fetchPage:fullTransport});
+  check(full.history.length===1&&full.totals.totalDeluxscore===707714&&full.research.profile.totalPlayCount===466,'captura completa incluye historial, total DX y contador');
+  document.getElementById('result').textContent=out.join('\n')+'\n7/7 pruebas correctas';
+})().catch(error=>{document.getElementById('result').textContent='FAIL '+error.stack;});
+</script></body></html>

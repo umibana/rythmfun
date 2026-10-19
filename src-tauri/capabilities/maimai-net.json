@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "maimai-net",
+  "description": "NET can deliver a capture to an active export session; no file or launcher access.",
+  "local": false,
+  "windows": ["maimai-net"],
+  "remote": { "urls": ["https://maimaidx.jp/maimai-mobile/*"] },
+  "permissions": ["allow-maimai-submit"]
+}

@@ -4,6 +4,7 @@ mod controller_binding;
 mod game_priority;
 mod hid_profile;
 mod input;
+mod maimai;
 mod nav;
 mod sound;
 mod wallpaper;

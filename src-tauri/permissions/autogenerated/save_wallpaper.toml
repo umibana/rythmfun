@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-wallpaper"
+description = "Enables the save_wallpaper command without any pre-configured scope."
+commands.allow = ["save_wallpaper"]
+
+[[permission]]
+identifier = "deny-save-wallpaper"
+description = "Denies the save_wallpaper command without any pre-configured scope."
+commands.deny = ["save_wallpaper"]
