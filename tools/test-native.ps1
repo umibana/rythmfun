@@ -1,4 +1,4 @@
-param([switch]$Offline)
+param([switch]$Offline, [string]$Filter='')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $arguments = @('test', '--manifest-path', (Join-Path $root 'src-tauri\Cargo.toml'), '--lib', '--no-run', '--message-format=json')
@@ -14,7 +14,7 @@ $artifacts = @($output | ForEach-Object {
 if ($artifacts.Count -ne 1) { throw "Expected one native test harness; found $($artifacts.Count)." }
 $original = [IO.Path]::GetFullPath($artifacts[0])
 if ($env:OS -ne 'Windows_NT') {
-    & $original
+    if($Filter){ & $original $Filter } else { & $original }
     exit $LASTEXITCODE
 }
 
@@ -28,7 +28,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-native.manifest') -Destina
 Copy-Item -LiteralPath $original -Destination $executable
 $loader = Join-Path (Split-Path -Parent (Split-Path -Parent $original)) 'WebView2Loader.dll'
 if (Test-Path -LiteralPath $loader) { Copy-Item -LiteralPath $loader -Destination $testRoot }
-& $executable --test-threads=1
+if($Filter){ & $executable --test-threads=1 $Filter } else { & $executable --test-threads=1 }
 $result = $LASTEXITCODE
 Write-Host "Native test artifacts: $testRoot"
 exit $result

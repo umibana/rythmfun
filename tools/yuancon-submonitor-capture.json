@@ -1,0 +1,122 @@
+[
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 1.21
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 2.96
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 4.06
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 4.86
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.05
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.25
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.43
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.6
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.78
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 5.96
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 6.13
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 6.3
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 6.46
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 6.66
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 7.0
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 7.3
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 7.43
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 7.56
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 7.7
+  },
+  {
+    "type": "joystick",
+    "id": 2,
+    "buttons": 512,
+    "time": 8.03
+  }
+]

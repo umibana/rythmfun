@@ -1,0 +1,7 @@
+UTC=2026-10-31T15:55:05.8162368Z
+Endpoint={0.0.0.00000000}.{4771dfcc-5da6-470e-b78d-ecda63f4a0ec}
+BeforeDb=-11.13031
+BeforeScalar=0.473635
+RequestedDb=-8.130312
+ActualDb=-8.130312
+ActualScalar=0.58

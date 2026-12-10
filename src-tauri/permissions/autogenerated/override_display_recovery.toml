@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-override-display-recovery"
+description = "Enables the override_display_recovery command without any pre-configured scope."
+commands.allow = ["override_display_recovery"]
+
+[[permission]]
+identifier = "deny-override-display-recovery"
+description = "Denies the override_display_recovery command without any pre-configured scope."
+commands.deny = ["override_display_recovery"]

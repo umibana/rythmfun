@@ -1,0 +1,6 @@
+PIN automático verificado el 2026-10-23.
+Perfil: spicetools-nabla.xml
+Trigger: Attach: out CARD_ENTRY_AUTH_SCENE
+Arranque de diagnóstico con -runas user, sin modificar el lanzador habitual.
+Log: AUTO_PIN_MACRO enabled, AUTO_PIN_MACRO_REQUEST detected for P1, petición cardmng.authpass seguida de carga game.sv7_load_* y datos del jugador.
+No se introdujeron dígitos manualmente durante la prueba.

@@ -4,6 +4,7 @@ use crate::nav::{Action, Nav, Outcome, Tab, Zone};
 use crate::sound;
 use crate::controller_binding::ControllerBinding;
 use crate::game_priority;
+use crate::launch_dialog::Choice;
 use leptos::{prelude::*, task::spawn_local};
 use std::time::Duration;
 use web_sys::HtmlInputElement;
@@ -11,6 +12,11 @@ use wasm_bindgen::JsCast;
 
 #[derive(Clone)]
 struct LaunchConfirmation { game: Game, reason: String }
+
+fn viewport_size() -> (f64, f64) {
+    (window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1280.0),
+     window().inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(720.0))
+}
 
 #[component]
 pub fn App() -> impl IntoView {
@@ -20,16 +26,44 @@ pub fn App() -> impl IntoView {
     let hid_name = RwSignal::new(None::<String>);
     let hid_raw = RwSignal::new(String::new());
     let controller_status = RwSignal::new(String::new());
+    let io4_buttons = RwSignal::new(None::<[bool; 8]>);
+    let ndx_connected = RwSignal::new(false);
+    let viewport = RwSignal::new(viewport_size());
+    let _ = window_event_listener(leptos::ev::resize, move |_| viewport.set(viewport_size()));
     let launching = RwSignal::new(None::<usize>);
     let playing = RwSignal::new(false);
+    let close_pending = RwSignal::new(false);
+    let closing = RwSignal::new(false);
+    let active_game = RwSignal::new(String::new());
+    let confirm_close = Callback::new(move |()| {
+        close_pending.set(false);
+        if !playing.get_untracked() || closing.get_untracked() { return; }
+        closing.set(true);
+        spawn_local(async move {
+            if let Err(e) = backend::stop_game().await {
+                closing.set(false);
+                status.set(Some((format!("No se pudo cerrar el juego: {e}"), true)));
+            }
+        });
+    });
+    Effect::new(move |_| {
+        if close_pending.get() {
+            if let Some(button) = document().get_element_by_id("close-cancel").and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = button.focus();
+            }
+        }
+    });
     let prefs = RwSignal::new(None::<backend::Prefs>);
+    let noron_active = Memo::new(move |_| prefs.with(|p| p.as_ref().is_some_and(|p| p.noron_display.active(ndx_connected.get()))));
+    crate::sonos::init(noron_active);
     spawn_local(async move {
         match backend::load_prefs().await {
             Ok(p) => prefs.set(Some(p)),
             Err(e) => status.set(Some((format!("No se pudieron cargar las preferencias: {e}"), true))),
         }
     });
-    let save_prefs = Callback::new(move |p: backend::Prefs| {
+    let save_prefs = Callback::new(move |mut p: backend::Prefs| {
+        p.noron_display = p.noron_display.normalized();
         prefs.set(Some(p));
         spawn_local(async move {
             if let Err(e) = backend::save_prefs(p).await {
@@ -44,7 +78,25 @@ pub fn App() -> impl IntoView {
             save_prefs.run(p);
         }
     });
+    Effect::new(move |previous: Option<bool>| {
+        let automatic = ndx_connected.get() && prefs.with(|p| p.as_ref().is_some_and(|p| p.noron_display.automatic));
+        // Enter fullscreen on activation, not on every preference change: F11 remains usable.
+        if automatic && previous != Some(true) && !playing.get_untracked() {
+            if let Some(mut p) = prefs.get_untracked() {
+                if !p.fullscreen { p.fullscreen = true; save_prefs.run(p); }
+            }
+        }
+        automatic
+    });
     let _ = window_event_listener(leptos::ev::keydown, move |e| {
+        if e.key() == "F8" && !e.repeat() && !e.alt_key() && !e.ctrl_key() && !e.meta_key() && !playing.get_untracked() {
+            if let Some(mut p) = prefs.get_untracked() {
+                p.noron_display.enabled = !noron_active.get_untracked();
+                p.noron_display.automatic = false;
+                save_prefs.run(p);
+                e.prevent_default();
+            }
+        }
         if backend::is_tauri() && e.key() == "F11" && !e.alt_key() && !e.ctrl_key() && !e.meta_key() {
             e.prevent_default();
             if !e.repeat() { toggle_fullscreen.run(()); }
@@ -74,7 +126,12 @@ pub fn App() -> impl IntoView {
         paths
     });
     let pending = RwSignal::new(None::<LaunchConfirmation>);
-    let allow_launch = RwSignal::new(false);
+    let launch_choice = RwSignal::new(Choice::Cancel);
+    let screen_check = RwSignal::new(None::<Result<backend::DisplayCheck, String>>);
+    let checking_screen = RwSignal::new(false);
+    let check_epoch = RwSignal::new(0_u64);
+    let screen_compatible = move || screen_check.with(|r| r.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|c| c.compatible)));
+    let recovery_pending = move || screen_check.with(|r| r.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|c| c.recovery_pending)));
     let wallpaper = RwSignal::new(None::<String>);
     let wallpaper_portrait = RwSignal::new(None::<String>);
     let wallpaper_landscape = RwSignal::new(None::<String>);
@@ -103,51 +160,106 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    let start_game = Callback::new(move |game: Game| {
+    let start_game = Callback::new(move |(game, force): (Game, bool)| {
         if playing.get_untracked() { return; }
         sound::play("whoosh", 0.0);
         launching.set(Some(nav.get_untracked().card));
         set_timeout(move || launching.set(None), Duration::from_millis(450));
         status.set(Some((format!("Iniciando {}…", game.name), false)));
         playing.set(true);
+        active_game.set(game.name.clone());
+        closing.set(false);
         spawn_local(async move {
-            match backend::launch(&game).await {
+            match backend::launch(&game, force).await {
                 Ok(()) => status.set(None),
                 Err(e) => status.set(Some((format!("{}: {e}", game.name), true))),
             }
             playing.set(false);
+            close_pending.set(false);
+            closing.set(false);
         });
     });
     let answer = Callback::new(move |allow: bool| {
+        if allow && (checking_screen.get_untracked() || !screen_compatible() || recovery_pending()) { return; }
         let request = pending.get_untracked();
+        check_epoch.update(|n| *n += 1);
         pending.set(None);
-        if allow { if let Some(request) = request { start_game.run(request.game); } }
+        if allow { if let Some(request) = request { start_game.run((request.game, false)); } }
     });
-    let choose_answer = Callback::new(move |allow: bool| {
-        allow_launch.set(allow);
-        let id = if allow { "launch-open" } else { "launch-cancel" };
+    let force_open = Callback::new(move |()| {
+        if checking_screen.get_untracked() || !screen_compatible() || !recovery_pending() { return; }
+        let Some(request) = pending.get_untracked() else { return; };
+        check_epoch.update(|n| *n += 1);
+        pending.set(None);
+        start_game.run((request.game, true));
+    });
+    let choose_answer = Callback::new(move |choice: Choice| {
+        let choice = if checking_screen.get_untracked()
+            || (choice == Choice::Open && (!screen_compatible() || recovery_pending()))
+            || (choice == Choice::Force && (!screen_compatible() || !recovery_pending())) { Choice::Cancel } else { choice };
+        launch_choice.set(choice);
+        let id = match choice { Choice::Cancel => "launch-cancel", Choice::Retry => "launch-retry", Choice::Open => "launch-open", Choice::Force => "launch-force" };
         if let Some(button) = document().get_element_by_id(id).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
             let _ = button.focus();
         }
     });
-    let on_action = Callback::new(move |a: Action| {
+    let retry_screen = Callback::new(move |()| {
+        let Some(request) = pending.get_untracked() else { return; };
+        check_epoch.update(|n| *n += 1);
+        let epoch = check_epoch.get_untracked();
+        screen_check.set(None);
+        checking_screen.set(true);
+        choose_answer.run(Choice::Cancel);
+        spawn_local(async move {
+            let result = backend::check_game_display(&request.game).await;
+            if check_epoch.get_untracked() == epoch && pending.with_untracked(|p| p.as_ref().is_some_and(|p| p.game.path == request.game.path)) {
+                screen_check.set(Some(result));
+                checking_screen.set(false);
+            }
+        });
+    });
+    let confirm_choice = Callback::new(move |()| match launch_choice.get_untracked() {
+        Choice::Cancel => answer.run(false),
+        Choice::Retry => retry_screen.run(()),
+        Choice::Open => answer.run(true),
+        Choice::Force => force_open.run(()),
+    });
+    let dispatch_action = Callback::new(move |(a, cabinet): (Action, bool)| {
         // Gamepad/HID keep arriving while a game runs; don't act on them (Confirm would relaunch).
         if playing.get_untracked() || !document().has_focus().unwrap_or(true) {
             return;
         }
         if pending.with_untracked(Option::is_some) {
             match a {
-                Action::Left => choose_answer.run(false),
-                Action::Right => choose_answer.run(true),
+                Action::Left => choose_answer.run(launch_choice.get_untracked().step(false, checking_screen.get_untracked(), screen_compatible(), recovery_pending())),
+                Action::Right => choose_answer.run(launch_choice.get_untracked().step(true, checking_screen.get_untracked(), screen_compatible(), recovery_pending())),
                 Action::Back => answer.run(false),
-                Action::Confirm => answer.run(allow_launch.get_untracked()),
+                Action::Confirm => confirm_choice.run(()),
             }
             return;
+        }
+        // Keyboard retains normal Tab/text-field editing. Cabinet inputs use focus traversal.
+        if noron_active.get_untracked() && nav.with_untracked(|n| n.zone == Zone::Bar) {
+            if a == Action::Back {
+                input::toolbar_action("back");
+                nav.update(|n| n.zone = Zone::Content);
+                sound::play("release", 0.0);
+            } else {
+                input::toolbar_action(match a { Action::Left => "left", Action::Right => "right", _ => "confirm" });
+                if nav.with_untracked(|n| n.zone == Zone::Content) { input::toolbar_action("back"); }
+                sound::play(if a == Action::Confirm { "press" } else { "tick" }, 0.0);
+            }
+            return;
+        }
+        if (cabinet || a == Action::Back) && nav.with_untracked(|n| n.zone == Zone::Content && n.tab == Tab::Settings) {
+            let action = match a { Action::Left => "left", Action::Right => "right", Action::Back => "back", Action::Confirm => "confirm" };
+            if input::settings_action(action) { return; }
         }
         status.set(None);
         let n = display_games.with_untracked(Vec::len);
         let (next, out) = nav.get_untracked().step(a, n);
         nav.set(next);
+        if noron_active.get_untracked() && out == Outcome::Back { input::toolbar_action("enter"); }
         let pan = if n > 1 { next.card as f64 / (n - 1) as f64 * 2.0 - 1.0 } else { 0.0 };
         match out {
             Outcome::Moved => sound::play("tick", if next.zone == Zone::Bar { 0.0 } else { pan }),
@@ -158,30 +270,43 @@ pub fn App() -> impl IntoView {
                 let list = display_games.get_untracked();
                 let active: Vec<_> = controllers.get_untracked().into_iter().map(|d| d.id).collect();
                 let bindings: Vec<_> = list.iter().map(|g| g.controller.as_ref().map(|c| c.id.as_str())).collect();
-                if game_priority::needs_confirmation(&bindings, &active, i) {
+                let reason = if game_priority::needs_confirmation(&bindings, &active, i) {
                     let preferred = list.iter().filter(|g| g.controller.as_ref().is_some_and(|c| active.contains(&c.id)))
                         .map(|g| g.name.clone()).collect::<Vec<_>>().join(", ");
-                    allow_launch.set(false);
-                    pending.set(Some(LaunchConfirmation { game: list[i].clone(), reason: format!("El control conectado está asociado a {preferred}.") }));
-                } else { start_game.run(list[i].clone()); }
+                    format!("El control conectado está asociado a {preferred}. ¿Quieres abrir este juego de todos modos?")
+                } else {
+                    "Selecciona Abrir juego para confirmar. No se iniciará hasta que lo aceptes.".into()
+                };
+                launch_choice.set(Choice::Cancel);
+                screen_check.set(None);
+                checking_screen.set(true);
+                pending.set(Some(LaunchConfirmation { game: list[i].clone(), reason }));
             }
             Outcome::Nothing => {}
         }
     });
 
+    let on_action = Callback::new(move |a| dispatch_action.run((a, true)));
     let vertical_home = move || {
         let n = nav.get_untracked();
         n.tab == Tab::Home && n.zone == Zone::Content && pending.with_untracked(Option::is_none)
-            && window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1.0)
-                <= window().inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
+            && (noron_active.get_untracked()
+                || window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1.0)
+                    <= window().inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0))
     };
-    input::keyboard(move |a| on_action.run(a), vertical_home);
+    input::keyboard(move |a| dispatch_action.run((a, false)), vertical_home);
     input::gamepad(move |a| on_action.run(a), move |devices| gamepad_devices.set(devices), vertical_home);
 
     let connect_hid = Callback::new(move |ask: bool| {
         spawn_local(async move {
-            match input::hid(ask, move |a| on_action.run(a), move |s| hid_raw.set(s),
+            match input::hid(ask, move |a| on_action.run(a), move |s| hid_raw.set(s), move |b| {
+                if io4_buttons.get_untracked() != Some(b) { io4_buttons.set(Some(b)); }
+            },
                 move |devices| {
+                    let connected = devices.iter().any(|d| d.vendor_id == 0x0ca3 && d.product_id == 0x0021);
+                    // Native snapshots enumerate physical presence even while game input is ceded.
+                    ndx_connected.set(connected);
+                    if !devices.iter().any(|d| d.vendor_id == 0x0ca3 && d.product_id == 0x0021) { io4_buttons.set(None); }
                     let bindings = devices.iter().map(|i: &input::HidInfo| ControllerBinding {
                         id: format!("hid:{:04x}:{:04x}", i.vendor_id, i.product_id), name: i.name.clone(),
                     }).collect::<Vec<_>>();
@@ -201,6 +326,7 @@ pub fn App() -> impl IntoView {
 
     Effect::new(move |_| {
         if pending.with(Option::is_some) {
+            retry_screen.run(());
             set_timeout(move || {
                 if let Some(button) = document().get_element_by_id("launch-cancel")
                     .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
@@ -213,6 +339,43 @@ pub fn App() -> impl IntoView {
     let tab = Memo::new(move |_| nav.get().tab);
 
     view! {
+        <div class="launcher-frame" class:cabinet=move || noron_active.get()
+            style=move || { let (w, h) = viewport.get(); prefs.with(|p| p.as_ref().map(|p| p.noron_display.style(w, h)).unwrap_or_default()) }>
+        <header class="bar" class:active=move || nav.get().zone == Zone::Bar
+            inert=move || pending.with(Option::is_some)>
+            <nav aria-label="Secciones">
+                <TabButton tab=Tab::Home label="Home" nav/>
+                <TabButton tab=Tab::Settings label="Settings" nav/>
+            </nav>
+            <div class="bar-tools">
+                {move || playing.get().then(|| view! {
+                    <button disabled=move || closing.get() on:click=move |_| close_pending.set(true)>
+                        {move || if closing.get() { "Cerrando…" } else { "Cerrar juego" }}
+                    </button>
+                })}
+                {backend::is_tauri().then(|| view! {
+                    <button class="fullscreen-toggle" title="Alternar pantalla completa (F11)"
+                        tabindex="-1" on:mousedown=|e| e.prevent_default()
+                        aria-label="Alternar pantalla completa" aria-pressed=move || prefs.with(|p| p.as_ref().is_some_and(|p| p.fullscreen)).to_string()
+                        prop:disabled=move || prefs.with(Option::is_none)
+                        on:click=move |_| toggle_fullscreen.run(())>"⛶"</button>
+                })}
+                <Clock/>
+            </div>
+            {move || noron_active.get().then(|| view! { <crate::weather::Weather/> })}
+        </header>
+        {move || noron_active.get().then(|| view! { <crate::sonos::Sonos playing/> })}
+        <div class="launcher-shell" class:noron=move || noron_active.get()
+            class:calibrating=move || prefs.with(|p| p.as_ref().is_some_and(|p| p.noron_display.calibration_guide))
+        >
+        <div class="noron-alignment-guide" aria-hidden="true"><span>"Abertura interior del aro"</span></div>
+        <div class="noron-ring-guides" aria-hidden="true">
+            {crate::io4_report::NAVIGATION_BUTTONS.into_iter().zip(["←", "→", "↶", "✓"]).map(move |(i, symbol)| {
+                let angle = (22.5 + i as f64 * 45.0).to_radians();
+                let style = format!("left:{}%;top:{}%;", 50.0 + 44.0 * angle.sin(), 50.0 - 44.0 * angle.cos());
+                view! { <span style=style class:pressed=move || io4_buttons.get().is_some_and(|b| b[i])>{symbol}</span> }
+            }).collect_view()}
+        </div>
         <div
             class="wallpaper"
             class:custom=move || wallpaper.with(Option::is_some)
@@ -228,39 +391,44 @@ pub fn App() -> impl IntoView {
             class:custom=move || wallpaper_landscape.with(Option::is_some)
             style=move || wallpaper_landscape.get().map(|w| format!("background-image: url(\"{w}\")")).unwrap_or_default()
         ></div>
-        <header class="bar" class:active=move || nav.get().zone == Zone::Bar>
-            <nav>
-                <TabButton tab=Tab::Home label="Home" nav/>
-                <TabButton tab=Tab::Settings label="Settings" nav/>
-            </nav>
-            <div class="bar-tools">
-                {backend::is_tauri().then(|| view! {
-                    <button class="fullscreen-toggle" title="Alternar pantalla completa (F11)"
-                        tabindex="-1" on:mousedown=|e| e.prevent_default()
-                        aria-label="Alternar pantalla completa" aria-pressed=move || prefs.with(|p| p.as_ref().is_some_and(|p| p.fullscreen)).to_string()
-                        prop:disabled=move || prefs.with(Option::is_none)
-                        on:click=move |_| toggle_fullscreen.run(())>"⛶"</button>
-                })}
-                <Clock/>
-            </div>
-        </header>
         {move || status.get().map(|(s, err)| view! {
             <p class="status" class:error=err role="status" on:click=move |_| status.set(None)>{s}</p>
         })}
         <main>
             {move || match tab.get() {
                 Tab::Home => view! { <Home games=display_games nav on_action launching/> }.into_any(),
-                Tab::Settings => view! { <Settings games loaded status wallpaper wallpaper_portrait wallpaper_landscape hid_name hid_raw controller_status connect_hid controllers prefs save_prefs/> }.into_any(),
+                Tab::Settings => view! { <Settings games loaded status wallpaper wallpaper_portrait wallpaper_landscape hid_name hid_raw io4_buttons controller_status connect_hid controllers prefs save_prefs/> }.into_any(),
             }}
         </main>
         <Hints nav hid_name/>
+        {move || close_pending.get().then(|| view! {
+            <div class="dialog-overlay">
+                <section class="launch-dialog" role="alertdialog" aria-modal="true" aria-labelledby="close-title"
+                    on:keydown=move |e| {
+                        if e.key() == "Escape" { e.prevent_default(); close_pending.set(false); }
+                        if e.key() == "Tab" {
+                            e.prevent_default();
+                            let cancel_focused = document().active_element().is_some_and(|e| e.id() == "close-cancel");
+                            let id = if cancel_focused { "close-confirm" } else { "close-cancel" };
+                            if let Some(button) = document().get_element_by_id(id).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) { let _ = button.focus(); }
+                        }
+                    }>
+                    <h2 id="close-title">{move || format!("¿Cerrar {}?", active_game.get())}</h2>
+                    <p>"Se terminará el juego. El progreso que no se haya guardado puede perderse."</p>
+                    <div class="dialog-actions">
+                        <button id="close-cancel" on:click=move |_| close_pending.set(false)>"Cancelar"</button>
+                        <button id="close-confirm" on:click=move |_| confirm_close.run(())>"Cerrar juego"</button>
+                    </div>
+                </section>
+            </div>
+        })}
         {move || pending.get().map(|request| view! {
             <div class="dialog-overlay">
                 <section class="launch-dialog" role="alertdialog" aria-modal="true" aria-labelledby="launch-title" aria-describedby="launch-reason"
                     on:keydown=move |e: leptos::ev::KeyboardEvent| {
                         if e.key() == "Tab" {
                             e.prevent_default();
-                            choose_answer.run(!allow_launch.get_untracked());
+                            choose_answer.run(launch_choice.get_untracked().step(!e.shift_key(), checking_screen.get_untracked(), screen_compatible(), recovery_pending()));
                             return;
                         }
                         let action = match e.key().as_str() {
@@ -275,15 +443,39 @@ pub fn App() -> impl IntoView {
                     }
                 >
                     <h2 id="launch-title">{format!("¿Abrir {}?", request.game.name)}</h2>
-                    <p id="launch-reason">{request.reason}" ¿Quieres abrir este juego de todos modos?"</p>
+                    <p id="launch-reason">{request.reason}</p>
+                    <div class="screen-check" role="status" aria-live="polite" class:compatible=screen_compatible
+                        class:incompatible=move || !checking_screen.get() && !screen_compatible()>
+                        <strong>{move || if checking_screen.get() { "Comprobando pantalla…" } else if screen_compatible() { "● Pantalla compatible" } else { "● Revisa la pantalla" }}</strong>
+                        {move || screen_check.get().map(|result| match result {
+                            Ok(check) => view! {
+                                <span class="screen-mode">{check.mode}</span>
+                                <span class="screen-monitor">{check.monitor}</span>
+                                <small>{if check.compatible { check.message } else { "Windows rechaza este modo. Conecta el monitor de este juego y pulsa Reintentar.".into() }}</small>
+                            }.into_any(),
+                            Err(error) => view! { <small>{error}</small> }.into_any(),
+                        })}
+                    </div>
+                    <Show when=recovery_pending>
+                        <p class="note">"Hay una restauración pendiente del monitor anterior. Forzar y abrir juego conservará ese respaldo y usará el monitor actual."</p>
+                    </Show>
                     <div class="dialog-actions">
-                        <button id="launch-cancel" class:chosen=move || !allow_launch.get() on:focus=move |_| allow_launch.set(false) on:click=move |_| answer.run(false)>"Cancelar"</button>
-                        <button id="launch-open" class:chosen=move || allow_launch.get() on:focus=move |_| allow_launch.set(true) on:click=move |_| answer.run(true)>"Abrir juego"</button>
+                        <button id="launch-cancel" class:chosen=move || launch_choice.get() == Choice::Cancel on:focus=move |_| launch_choice.set(Choice::Cancel) on:click=move |_| answer.run(false)>"Cancelar"</button>
+                        <button id="launch-retry" class:chosen=move || launch_choice.get() == Choice::Retry disabled=move || checking_screen.get()
+                            on:focus=move |_| launch_choice.set(Choice::Retry) on:click=move |_| retry_screen.run(())>"Reintentar"</button>
+                        <button id="launch-open" class:chosen=move || launch_choice.get() == Choice::Open disabled=move || checking_screen.get() || !screen_compatible() || recovery_pending()
+                            on:focus=move |_| launch_choice.set(Choice::Open) on:click=move |_| answer.run(true)>"Abrir juego"</button>
+                        <Show when=recovery_pending>
+                            <button id="launch-force" class:chosen=move || launch_choice.get() == Choice::Force disabled=move || checking_screen.get() || !screen_compatible()
+                                on:focus=move |_| launch_choice.set(Choice::Force) on:click=move |_| force_open.run(())>"Forzar y abrir juego"</button>
+                        </Show>
                     </div>
                     <p class="note">"← / → elegir · confirmar aceptar · volver cancelar"</p>
                 </section>
             </div>
         })}
+        </div>
+        </div>
     }
 }
 
@@ -291,6 +483,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Hints(nav: RwSignal<Nav>, hid_name: RwSignal<Option<String>>) -> impl IntoView {
     let tasoller = move || hid_name.with(|name| name.as_ref().is_some_and(|n| n.contains("TASOLLER")));
+    let ndx = move || hid_name.with(|name| name.as_ref().is_some_and(|n| n.contains("NoronDX")));
     let hints = move || match nav.with(|n| (n.zone, n.tab)) {
         (Zone::Bar, _) => vec![("← →", "Cambiar"), ("⏎", "Entrar")],
         (Zone::Content, Tab::Home) => vec![("← →", "Elegir"), ("⌫", "Menú"), ("⏎", "Jugar")],
@@ -301,7 +494,14 @@ fn Hints(nav: RwSignal<Nav>, hid_name: RwSignal<Option<String>>) -> impl IntoVie
             class:vertical-home=move || nav.with(|n| n.tab == Tab::Home && n.zone == Zone::Content)>
             <span class="device">{move || hid_name.get().unwrap_or_else(|| "Teclado o gamepad".into())}</span>
             <span class="keys">
-                {move || if tasoller() {
+                {move || if ndx() {
+                    view! {
+                        <span class="hint"><kbd>"←"</kbd>"Anterior"</span>
+                        <span class="hint"><kbd>"→"</kbd>"Siguiente"</span>
+                        <span class="hint"><kbd>"↶"</kbd>"Volver"</span>
+                        <span class="hint"><kbd>"✓"</kbd>"Confirmar"</span>
+                    }.into_any()
+                } else if tasoller() {
                     view! {
                         <span class="hint pad-left"><kbd><span class="direction-horizontal">"←"</span><span class="direction-vertical">"↑"</span></kbd><span class="direction-horizontal">"Izquierda"</span><span class="direction-vertical">"Arriba"</span></span>
                         <span class="hint pad-right"><kbd><span class="direction-horizontal">"→"</span><span class="direction-vertical">"↓"</span></kbd><span class="direction-horizontal">"Derecha"</span><span class="direction-vertical">"Abajo"</span></span>
@@ -335,10 +535,10 @@ fn TabButton(tab: Tab, label: &'static str, nav: RwSignal<Nav>) -> impl IntoView
             class:current=move || nav.get().tab == tab
             class:focused=move || nav.with(|n| n.tab == tab && n.zone == Zone::Bar)
             on:mousedown=|e| e.prevent_default()
-            on:click=move |_| nav.update(|n| {
-                n.tab = tab;
-                n.zone = Zone::Content;
-            })
+            on:click=move |_| {
+                nav.update(|n| { n.tab = tab; n.zone = Zone::Content; });
+                input::toolbar_action("back");
+            }
         >
             {label}
         </button>
@@ -354,8 +554,8 @@ fn now() -> (String, String) {
         o
     };
     let d = js_sys::Date::new_0();
-    let time = d.to_locale_time_string_with_options("es-CL", &opts(&[("hour", "2-digit"), ("minute", "2-digit"), ("hourCycle", "h23")]));
-    let date = d.to_locale_date_string("es-CL", &opts(&[("weekday", "short"), ("day", "numeric"), ("month", "short")]));
+    let time = d.to_locale_time_string_with_options("es-CL", &opts(&[("hour", "2-digit"), ("minute", "2-digit"), ("hourCycle", "h23"), ("timeZone", "America/Santiago")]));
+    let date = d.to_locale_date_string("es-CL", &opts(&[("weekday", "long"), ("day", "numeric"), ("month", "long"), ("timeZone", "America/Santiago")]));
     (time.into(), date.into())
 }
 
@@ -365,6 +565,7 @@ fn Clock() -> impl IntoView {
     set_interval(move || t.set(now()), Duration::from_secs(10));
     view! {
         <div class="clock">
+            <span class="clock-location">"Santiago de Chile"</span>
             <time class="time">{move || t.get().0}</time>
             <time class="date">{move || t.get().1}</time>
         </div>
@@ -461,6 +662,7 @@ fn Settings(
     wallpaper_landscape: RwSignal<Option<String>>,
     hid_name: RwSignal<Option<String>>,
     hid_raw: RwSignal<String>,
+    io4_buttons: RwSignal<Option<[bool; 8]>>,
     controller_status: RwSignal<String>,
     connect_hid: Callback<bool>,
     controllers: Memo<Vec<ControllerBinding>>,
@@ -475,6 +677,8 @@ fn Settings(
         (id, RwSignal::new(g))
     };
     let draft: Draft = RwSignal::new(games.get_untracked().into_iter().map(fresh).collect());
+
+    let editing = RwSignal::new(None::<u32>);
 
     // ponytail: writes on every edit; debounce if images make this slow.
     Effect::new(move |prev: Option<()>| {
@@ -492,12 +696,19 @@ fn Settings(
 
     view! {
         <section class="settings">
-            <h2>"Juegos"</h2>
+            {move || editing.get().and_then(|id| draft.with(|rows| rows.iter().find(|(key, _)| *key == id).map(|(_, g)| *g)))
+                .map(|g| view! { <GameEditor g controllers editing/> })}
+            <div class="settings-overview" style:display=move || if editing.get().is_some() { "none" } else { "block" }>
+            <div class="game-list-heading"><h2>"Juegos"</h2><span>"Los cambios se guardan automáticamente"</span></div>
             <For each=move || draft.get() key=|(id, _)| *id let((id, g))>
-                <GameRow id g draft controllers/>
+                <GameRow id g draft editing/>
             </For>
             <div class="actions">
-                <button on:click=move |_| draft.update(|v| v.push(fresh(Game::default())))>"Agregar juego"</button>
+                <button on:click=move |_| {
+                    let entry = fresh(Game::default());
+                    draft.update(|v| v.push(entry));
+                    editing.set(Some(entry.0));
+                }>"Agregar juego"</button>
             </div>
 
             <h2>"Tarjetas (Aime)"</h2>
@@ -505,6 +716,8 @@ fn Settings(
 
             <h2>"Sistema"</h2>
             <SystemPrefs prefs save_prefs/>
+            <DisplayRecovery/>
+            <crate::remote_control::RemoteControlSettings/>
 
             <h2>"Fondo de pantalla"</h2>
             <p>"El fondo cambia automáticamente según la orientación de la ventana. Usa una imagen 9:16 para vertical y 16:9 para horizontal; se recortan al centro para llenar la pantalla."</p>
@@ -516,15 +729,24 @@ fn Settings(
             <h2>"Controlador"</h2>
             <p>{move || hid_name.get().unwrap_or_else(|| "Teclado o gamepad".into())}</p>
             <p>{controller_status}</p>
+            <p>"NoronDX IO4: un botón por acción: ← anterior · → siguiente · ✓ confirmar · ↶ volver. Los otros cuatro quedan sin asignación en el launcher. Suelta los botones entre acciones."</p>
+            <p>"En Settings: anterior/siguiente recorren los controles; confirmar los activa. En un ajuste numérico, confirma para editar y vuelve a confirmar o usa volver para terminar."</p>
+            <div class="io4-diagnostic" aria-label="Botones del aro NoronDX">
+                {(0..8).map(move |i| view! {
+                    <span class:pressed=move || io4_buttons.get().is_some_and(|b| b[i])
+                        aria-label=move || format!("Botón {}: {}", i + 1, if io4_buttons.get().is_some_and(|b| b[i]) { "pulsado" } else { "suelto" })>{i + 1}</span>
+                }).collect_view()}
+            </div>
             <p>"TASOLLER PLUS: izquierda (amarillo) | derecha (naranja) | volver (morado) | confirmar (rosa), de izquierda a derecha y en ambas filas. Los LED aumentan de brillo al tocar. Una acción por toque. Durante el juego, FN1 + FN2 simultáneos lo cierran y vuelven al launcher."</p>
             <button on:click=move |_| connect_hid.run(true)>"Conectar controlador"</button>
             <pre class="raw">{hid_raw}</pre>
+            </div>
         </section>
     }
 }
 
 #[component]
-fn GameRow(id: u32, g: RwSignal<Game>, draft: Draft, controllers: Memo<Vec<ControllerBinding>>) -> impl IntoView {
+fn GameRow(id: u32, g: RwSignal<Game>, draft: Draft, editing: RwSignal<Option<u32>>) -> impl IntoView {
     let shift = move |d: isize| {
         draft.update(|v| {
             let Some(i) = v.iter().position(|(k, _)| *k == id) else { return };
@@ -534,6 +756,66 @@ fn GameRow(id: u32, g: RwSignal<Game>, draft: Draft, controllers: Memo<Vec<Contr
             }
         })
     };
+    view! {
+        <article class="game-summary">
+            <div class="game-summary-art" aria-hidden="true">
+                {move || g.with(|game| if game.image.is_empty() { view! { <span>"♪"</span> }.into_any() }
+                    else { view! { <img src=game.image.clone() alt=""/> }.into_any() })}
+            </div>
+            <div class="game-summary-copy">
+                <strong>{move || g.with(|game| if game.name.is_empty() { "Juego sin nombre".into() } else { game.name.clone() })}</strong>
+                <span title=move || g.with(|game| game.path.clone())>{move || g.with(|game| if game.path.is_empty() { "Elige un ejecutable para comenzar".into() } else { game.path.clone() })}</span>
+            </div>
+            <div class="game-summary-actions">
+                <button id=format!("configure-game-{id}") class="configure-game" on:click=move |_| editing.set(Some(id))>"Configurar"</button>
+                <button title="Subir" aria-label="Subir juego" disabled=move || draft.with(|v| v.first().is_some_and(|(k, _)| *k == id)) on:click=move |_| shift(-1)>"↑"</button>
+                <button title="Bajar" aria-label="Bajar juego" disabled=move || draft.with(|v| v.last().is_some_and(|(k, _)| *k == id)) on:click=move |_| shift(1)>"↓"</button>
+                <button title="Quitar" aria-label="Quitar juego" on:click=move |_| draft.update(|v| v.retain(|(k, _)| *k != id))>"✕"</button>
+            </div>
+        </article>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GameSection { General, Display, Sound, Controller, Advanced }
+
+#[component]
+fn GameEditor(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>, editing: RwSignal<Option<u32>>) -> impl IntoView {
+    let section = RwSignal::new(GameSection::General);
+    let return_id = editing.get_untracked().unwrap_or_default();
+    Effect::new(move |_| {
+        set_timeout(move || {
+            if let Some(button) = document().get_element_by_id("game-editor-back").and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = button.focus();
+                button.scroll_into_view();
+            }
+        }, Duration::from_millis(0));
+    });
+    view! {
+        <div class="game-editor">
+            <button id="game-editor-back" class="game-editor-back" on:click=move |_| {
+                editing.set(None);
+                set_timeout(move || {
+                    if let Some(button) = document().get_element_by_id(&format!("configure-game-{return_id}")).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) { let _ = button.focus(); }
+                }, Duration::from_millis(0));
+            }>"← Volver a juegos"</button>
+            <header class="game-editor-heading"><p>"CONFIGURACIÓN DEL JUEGO"</p>
+                <h2>{move || g.with(|game| if game.name.is_empty() { "Juego sin nombre".into() } else { game.name.clone() })}</h2>
+                <span>"Los cambios se guardan automáticamente"</span>
+            </header>
+            <nav class="game-editor-sections" aria-label="Secciones del juego">
+                {[(GameSection::General, "General"), (GameSection::Display, "Pantalla"), (GameSection::Sound, "Sonido"), (GameSection::Controller, "Controlador"), (GameSection::Advanced, "Avanzado")].into_iter().map(move |(value, label)| view! {
+                    <button class:active=move || section.get() == value aria-pressed=move || section.get() == value on:click=move |_| section.set(value)>{label}</button>
+                }).collect_view()}
+            </nav>
+            <GameOptions g controllers section/>
+        </div>
+    }
+}
+
+/// Per-game extras: scripts, card file and display mode. Empty / 0 = not used.
+#[component]
+fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>, section: RwSignal<GameSection>) -> impl IntoView {
     let on_image = move |e: leptos::ev::Event| {
         let input: HtmlInputElement = event_target(&e);
         if let Some(file) = input.files().and_then(|l| l.get(0)) {
@@ -551,40 +833,12 @@ fn GameRow(id: u32, g: RwSignal<Game>, draft: Draft, controllers: Memo<Vec<Contr
             }
         })
     };
-    view! {
-        <div class="row">
-            <label class="thumb" title="Elegir imagen">
-                {move || {
-                    let img = g.with(|g| g.image.clone());
-                    (!img.is_empty()).then(|| view! { <img src=img alt=""/> })
-                }}
-                <input type="file" accept="image/*" on:change=on_image/>
-            </label>
-            <input
-                placeholder="Nombre"
-                prop:value=move || g.with(|g| g.name.clone())
-                on:input=move |e| g.update(|g| g.name = event_target_value(&e))
-            />
-            <input
-                class="path"
-                placeholder="C:\\juegos\\juego.bat"
-                prop:value=move || g.with(|g| g.path.clone())
-                on:input=move |e| g.update(|g| g.path = event_target_value(&e))
-            />
-            {backend::is_tauri().then(|| view! { <button on:click=browse>"Examinar…"</button> })}
-            <button title="Subir" on:click=move |_| shift(-1)>"↑"</button>
-            <button title="Bajar" on:click=move |_| shift(1)>"↓"</button>
-            <button title="Quitar" on:click=move |_| draft.update(|v| v.retain(|(k, _)| *k != id))>"✕"</button>
-        </div>
-        <GameOptions g controllers/>
-    }
-}
 
-/// Per-game extras: scripts, card file and display mode. Empty / 0 = not used.
-#[component]
-fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> impl IntoView {
     let choices = Memo::new(move |_| {
-        let mut list = vec![ControllerBinding { id: "hid:0e8f:1231".into(), name: "TASOLLER PLUS".into() }];
+        let mut list = vec![
+            ControllerBinding { id: "hid:0e8f:1231".into(), name: "TASOLLER PLUS".into() },
+            ControllerBinding { id: "hid:0ca3:0021".into(), name: "NoronDX IO4".into() },
+        ];
         for binding in controllers.get().into_iter().chain(g.with(|g| g.controller.clone())) {
             if !list.iter().any(|c| c.id == binding.id) { list.push(binding); }
         }
@@ -617,8 +871,39 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
         }
     };
     view! {
-        <details class="options">
-            <summary>"Opciones"</summary>
+        <div class="options game-editor-panel">
+            <section style:display=move || if section.get() == GameSection::General { "block" } else { "none" }>
+                <h3>"General"</h3>
+                <div class="game-general-art">
+                    <label class="thumb" title="Elegir imagen">
+                        {move || g.with(|game| (!game.image.is_empty()).then(|| view! { <img src=game.image.clone() alt="Portada del juego"/> }))}
+                        <input id="game-art-input" type="file" accept="image/*" on:change=on_image/>
+                    </label>
+                    <div><strong>"Portada del juego"</strong><p class="note">"Elige una imagen para reconocerlo en Home."</p>
+                        <button on:click=move |_| { if let Some(input) = document().get_element_by_id("game-art-input").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) { input.click(); } }>"Elegir imagen…"</button>
+                    </div>
+                </div>
+                <div class="grid">
+                    {text("Nombre", "Nombre del juego", |g| &g.name, |g, v| g.name = v)}
+                    {text("Ejecutable o acceso directo", r"C:\juegos\juego.bat", |g| &g.path, |g, v| g.path = v)}
+                </div>
+                {backend::is_tauri().then(|| view! { <button class="game-browse" on:click=browse>"Examinar ejecutable…"</button> })}
+            </section>
+            <section style:display=move || if section.get() == GameSection::Sound { "block" } else { "none" }>
+                <h3>"Sonido"</h3>
+                <p>"Ajusta el volumen base del juego como porcentaje de amplitud del volumen de Windows al iniciar."</p>
+                <label class="game-volume"><span>"Volumen base"</span>
+                    <div class="game-volume-input"><input type="number" min="0" max="100" step="1" aria-label="Volumen base en porcentaje"
+                        prop:value=move || g.with(|game| crate::game_audio::effective_audio(game.audio, &game.name, &game.path).base_percent.to_string())
+                        on:input=move |e| { if let Ok(value) = event_target_value(&e).parse::<i32>() { g.update(|game| game.audio = Some(crate::game_audio::AudioSettings { base_percent: value.clamp(0, 100) as u8 })); } }/>
+                    <span>"%"</span></div>
+                </label>
+                <button on:click=move |_| g.update(|game| game.audio = None)>"Restablecer valor predeterminado"</button>
+                <p class="note">{move || g.with(|game| format!("Predeterminado para este juego: {}%.", crate::game_audio::effective_audio(None, &game.name, &game.path).base_percent))}</p>
+                <p class="game-audio-note">"Se aplica al próximo inicio y afecta temporalmente a toda la salida de audio. Al cerrar el juego, se restaura el volumen anterior. Los controles de auriculares del juego siguen funcionando."</p>
+            </section>
+            <section style:display=move || if section.get() == GameSection::Controller { "block" } else { "none" }>
+                <h3>"Controlador"</h3>
             <label class="controller-choice">
                 <span>"Control asociado"</span>
                 <select
@@ -633,6 +918,9 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
                 </select>
             </label>
             <p class="note">"Al conectar este control, el juego aparece primero en Home. Abrir otro juego pedirá confirmación."</p>
+            </section>
+            <section style:display=move || if section.get() == GameSection::Advanced { "block" } else { "none" }>
+            <h3>"Avanzado"</h3>
             {move || g.with(|game| {
                 let name = game.name.to_ascii_lowercase();
                 let path = game.path.to_ascii_lowercase();
@@ -644,6 +932,9 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
                 {text("Script después", r"C:\juegos\despues.bat", |g| &g.post, |g, v| g.post = v)}
                 {text("Archivo de tarjeta", r"DEVICE\aime.txt (relativo al juego)", |g| &g.aime_path, |g, v| g.aime_path = v)}
             </div>
+            </section>
+            <section style:display=move || if section.get() == GameSection::Display { "block" } else { "none" }>
+            <h3>"Pantalla"</h3>
             <p class="note">"Pantalla principal mientras se juega. Vacío = no cambiar. Resolución en horizontal (ej. 1920×1080); la rotación la gira."</p>
             <div class="grid display">
                 {num("Ancho", |d| d.width, |d, v| d.width = v)}
@@ -664,7 +955,8 @@ fn GameOptions(g: RwSignal<Game>, controllers: Memo<Vec<ControllerBinding>>) -> 
                     </select>
                 </label>
             </div>
-        </details>
+            </section>
+        </div>
     }
 }
 
@@ -772,6 +1064,33 @@ fn MajdataTool(g: RwSignal<Game>) -> impl IntoView {
 }
 
 #[component]
+fn DisplayRecovery() -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let result = RwSignal::new(None::<(String, bool)>);
+    view! {
+        <h3>"Recuperación de pantalla"</h3>
+        <p>"Si ya no tienes el monitor anterior, puedes omitir su restauración pendiente. Se conservará una copia del respaldo y el próximo juego guardará la configuración del monitor actual para restaurarla al salir."</p>
+        <button disabled=move || busy.get() on:click=move |_| {
+            if busy.get_untracked() { return; }
+            busy.set(true);
+            result.set(None);
+            spawn_local(async move {
+                let message = match backend::override_display_recovery().await {
+                    Ok(Some(path)) => (format!("Recuperación omitida. Ya puedes abrir el juego usando el monitor actual. Respaldo anterior: {path}"), false),
+                    Ok(None) => ("No hay una restauración de pantalla pendiente. Ya puedes usar el monitor actual.".into(), false),
+                    Err(error) => (error, true),
+                };
+                result.set(Some(message));
+                busy.set(false);
+            });
+        }>{move || if busy.get() { "Archivando respaldo…" } else { "Usar monitor actual" }}</button>
+        <p role="status" aria-live="polite" class:err=move || result.with(|r| r.as_ref().is_some_and(|(_, error)| *error))>
+            {move || result.get().map(|(text, _)| text)}
+        </p>
+    }
+}
+
+#[component]
 fn SystemPrefs(prefs: RwSignal<Option<backend::Prefs>>, save_prefs: Callback<backend::Prefs>) -> impl IntoView {
     let toggle = move |label: &'static str, get: fn(&backend::Prefs) -> bool, set: fn(&mut backend::Prefs, bool)| {
         view! {
@@ -792,9 +1111,71 @@ fn SystemPrefs(prefs: RwSignal<Option<backend::Prefs>>, save_prefs: Callback<bac
     };
     view! {
         <div class="prefs">
+            <crate::sonos::SonosSettings/>
+            <p class="weather-credit">"Clima de Santiago: "<a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer" on:click=move |e| {
+                if backend::is_tauri() { e.prevent_default(); spawn_local(async { let _ = backend::open_weather_source().await; }); }
+            }>"Open-Meteo"</a></p>
             {toggle("Iniciar con Windows", |p| p.autostart, |p, v| p.autostart = v)}
             {toggle("Siempre encima (excepto mientras se juega)", |p| p.always_on_top, |p, v| p.always_on_top = v)}
             {toggle("Pantalla completa (F11 para alternar)", |p| p.fullscreen, |p, v| p.fullscreen = v)}
+            <label class="cabinet-mode">"Encuadre de pantalla"
+                <select aria-label="Encuadre de pantalla" prop:value=move || prefs.with(|p| p.map(|p| if p.noron_display.automatic { "auto" } else if p.noron_display.enabled { "noron" } else { "normal" }).unwrap_or("auto"))
+                    on:change=move |e| {
+                        if let Some(mut p) = prefs.get_untracked() {
+                            let mode = event_target_value(&e);
+                            p.noron_display.automatic = mode == "auto";
+                            p.noron_display.enabled = mode == "noron";
+                            save_prefs.run(p);
+                        }
+                    }>
+                    <option value="auto">"Automático: NDX → encuadre y pantalla completa"</option>
+                    <option value="normal">"Normal"</option>
+                    <option value="noron">"NoronDX / SDEZ"</option>
+                </select>
+            </label>
+            <fieldset class="noron-calibration">
+                <legend>"Pantalla NoronDX"</legend>
+                <p>"El encuadre parte de SDEZ y mantiene fijo el centro al cambiar el tamaño. Usa la guía para alinearlo con la abertura interior del control. F8 alterna entre normal y NoronDX."</p>
+                {toggle("Mostrar guía de alineación", |p| p.noron_display.calibration_guide, |p, v| p.noron_display.calibration_guide = v)}
+                <label>"Tamaño del círculo"
+                    <input type="range" min="50" max="100" step="1" aria-label="Tamaño del círculo NoronDX"
+                        prop:value=move || prefs.with(|p| p.map(|p| p.noron_display.normalized().scale * 100.0).unwrap_or(100.0))
+                        on:input=move |e| {
+                            if let (Some(mut p), Ok(value)) = (prefs.get_untracked(), event_target_value(&e).parse::<f64>()) {
+                                p.noron_display.scale = value / 100.0;
+                                save_prefs.run(p);
+                            }
+                        }/>
+                </label>
+                <label>"Centrado horizontal"
+                    <input type="range" min="-160" max="160" step="1" aria-label="Centrado horizontal NoronDX"
+                        prop:value=move || prefs.with(|p| p.map(|p| p.noron_display.normalized().offset_x).unwrap_or(0.0))
+                        on:input=move |e| {
+                            if let (Some(mut p), Ok(value)) = (prefs.get_untracked(), event_target_value(&e).parse::<f64>()) {
+                                p.noron_display.offset_x = value;
+                                save_prefs.run(p);
+                            }
+                        }/>
+                </label>
+                <label>"Posición vertical: arriba → abajo"
+                    <input type="range" min="0" max="100" step="1" aria-label="Posición vertical NoronDX"
+                        prop:value=move || prefs.with(|p| p.map(|p| p.noron_display.normalized().position * 100.0).unwrap_or(100.0))
+                        on:input=move |e| {
+                            if let (Some(mut p), Ok(value)) = (prefs.get_untracked(), event_target_value(&e).parse::<f64>()) {
+                                p.noron_display.position = value / 100.0;
+                                save_prefs.run(p);
+                            }
+                        }/>
+                </label>
+                <button on:click=move |_| {
+                    if let Some(mut p) = prefs.get_untracked() {
+                        p.noron_display.scale = 1.0;
+                        p.noron_display.position = 1.0;
+                        p.noron_display.offset_x = 0.0;
+                        save_prefs.run(p);
+                    }
+                }>"Restablecer encuadre de SDEZ"</button>
+            </fieldset>
         </div>
     }
 }

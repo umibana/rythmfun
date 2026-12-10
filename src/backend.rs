@@ -21,6 +21,7 @@ pub struct Game {
     pub post: String,
     pub aime_path: String,
     pub display: Display,
+    pub audio: Option<crate::game_audio::AudioSettings>,
     pub controller: Option<crate::controller_binding::ControllerBinding>,
 }
 
@@ -103,6 +104,30 @@ async fn call(cmd: &str, args: impl Serialize) -> Result<JsValue, String> {
     invoke(cmd, args).await.map_err(js_err)
 }
 
+pub async fn remote_control(command: &str) -> Result<crate::remote_control::Status, String> {
+    if !is_tauri() { return Ok(crate::remote_control::Status::default()); }
+    let value = call(command, NoArgs {}).await?;
+    serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
+}
+
+pub async fn open_weather_source() -> Result<(), String> {
+    call("open_weather_source", NoArgs {}).await.map(|_| ())
+}
+
+pub async fn sonos_snapshot(preferred: &str, seed: &str, refresh: bool) -> Result<crate::sonos::Snapshot, String> {
+    if !is_tauri() { return Err("Sonos está disponible en la aplicación de Windows".into()); }
+    #[derive(Serialize)]
+    struct Args<'a> { preferred: &'a str, seed: &'a str, refresh: bool }
+    let value = call("sonos_snapshot", Args { preferred, seed, refresh }).await?;
+    serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
+}
+
+pub async fn sonos_control(room: &str, action: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Args<'a> { room: &'a str, action: &'a str }
+    call("sonos_control", Args { room, action }).await.map(|_| ())
+}
+
 #[derive(Serialize)]
 struct NoArgs {}
 
@@ -155,16 +180,46 @@ pub async fn save_games(games: &[Game]) -> Result<(), String> {
 }
 
 /// Resolves when the game (and its pre/post scripts) has finished.
-pub async fn launch(game: &Game) -> Result<(), String> {
+pub async fn stop_game() -> Result<(), String> {
+    if is_tauri() { call("stop_game", NoArgs {}).await.map(|_| ()) }
+    else { Ok(()) }
+}
+
+pub async fn override_display_recovery() -> Result<Option<String>, String> {
+    if !is_tauri() { return Err("La recuperación de pantalla está disponible en la aplicación de escritorio".into()); }
+    let result = call("override_display_recovery", NoArgs {}).await?;
+    serde_wasm_bindgen::from_value(result).map_err(|e| e.to_string())
+}
+
+pub async fn launch(game: &Game, force_display_recovery: bool) -> Result<(), String> {
     if is_tauri() {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Args<'a> {
             game: &'a Game,
+            force_display_recovery: bool,
         }
-        call("launch", Args { game }).await.map(|_| ())
+        call("launch", Args { game, force_display_recovery }).await.map(|_| ())
     } else {
         leptos::logging::log!("launch (browser dev, not executed): {}", game.path);
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DisplayCheck { pub monitor: String, pub mode: String, pub compatible: bool, pub message: String, pub recovery_pending: bool }
+
+pub async fn check_game_display(game: &Game) -> Result<DisplayCheck, String> {
+    if is_tauri() {
+        #[derive(Serialize)] struct Args<'a> { game: &'a Game }
+        let result = call("check_game_display", Args { game }).await?;
+        serde_wasm_bindgen::from_value(result).map_err(|e| e.to_string())
+    } else {
+        Ok(DisplayCheck { monitor: "Vista previa del navegador".into(), mode: if game.display.hz > 0 {
+            let portrait = game.display.rotation.is_some_and(|r| r % 180 != 0);
+            let (w, h) = if portrait { (game.display.height, game.display.width) } else { (game.display.width, game.display.height) };
+            format!("{w} × {h} · {} Hz", game.display.hz)
+        } else { "Mantener modo actual".into() }, compatible: true, message: "La compatibilidad real se comprueba en Windows".into(), recovery_pending: false })
     }
 }
 
@@ -174,6 +229,7 @@ pub struct Prefs {
     pub autostart: bool,
     pub always_on_top: bool,
     pub fullscreen: bool,
+    pub noron_display: crate::noron_display::NoronDisplay,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -271,7 +327,7 @@ mod majdata_tests {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { autostart: true, always_on_top: true, fullscreen: true }
+        Prefs { autostart: true, always_on_top: true, fullscreen: true, noron_display: Default::default() }
     }
 }
 

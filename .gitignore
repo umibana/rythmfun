@@ -4,3 +4,11 @@
 .DS_Store
 /tools/majdata-import/__pycache__/
 /tools/majdata-import/artwork-cache/*.exe
+
+# Compiled mod outputs and third-party binaries
+/mods/*/build/
+/sdvx-setup-stage/*
+!/sdvx-setup-stage/*.ps1
+*.pdb
+/tools/*-result.json
+/tools/*.run-backup.json

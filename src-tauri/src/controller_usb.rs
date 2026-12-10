@@ -9,6 +9,33 @@ type Handle = *mut c_void;
 struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
 #[repr(C)]
 struct InterfaceData { size: u32, guid: Guid, flags: u32, reserved: usize }
+#[repr(C)]
+struct DeviceInfoData { size: u32, guid: Guid, instance: u32, reserved: usize }
+#[repr(C)]
+struct PropertyKey { guid: Guid, id: u32 }
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Get_Parent(parent: *mut u32, instance: u32, flags: u32) -> u32;
+    fn CM_Get_DevNode_PropertyW(instance: u32, key: *const PropertyKey, kind: *mut u32, buffer: *mut u8, size: *mut u32, flags: u32) -> u32;
+}
+
+// Walk USB ancestry using metadata only, including while a game owns its handles.
+fn is_supernova(mut instance: u32) -> bool {
+    let key = PropertyKey { guid: Guid { a: 0x540b947e, b: 0x8b40, c: 0x45bc,
+        d: [0xa8,0xa2,0x6a,0x0b,0x89,0x4c,0xbd,0xa2] }, id: 4 };
+    for _ in 0..4 {
+        let mut text = [0u16;256]; let mut size = 512; let mut kind = 0;
+        if unsafe { CM_Get_DevNode_PropertyW(instance, &key, &mut kind, text.as_mut_ptr().cast(), &mut size, 0) } == 0 {
+            let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+            if String::from_utf16_lossy(&text[..end]).to_ascii_lowercase().starts_with("supernova") { return true; }
+        }
+        let mut parent = 0;
+        if unsafe { CM_Get_Parent(&mut parent, instance, 0) } != 0 { break; }
+        instance = parent;
+    }
+    false
+}
 
 // DeviceInterfaceGUIDs advertised by TASOLLER PLUS's WinUSB interface (MI_00).
 const GUID: Guid = Guid { a: 0x1d4b2365, b: 0x4749, c: 0x48ea, d: [0xb3, 0x8a, 0x7c, 0x6f, 0xdd, 0xdd, 0x7e, 0x26] };
@@ -40,6 +67,10 @@ impl Drop for DeviceSet {
 }
 
 fn paths(guid: &Guid, identity: &str) -> Result<Vec<Vec<u16>>, String> {
+    Ok(interface_paths(guid, identity)?.into_iter().map(|(path, _)| path).collect())
+}
+
+fn interface_paths(guid: &Guid, identity: &str) -> Result<Vec<(Vec<u16>, bool)>, String> {
     let set = unsafe { SetupDiGetClassDevsW(guid, null(), null_mut(), 0x12) };
     if set as isize == -1 { return Err(std::io::Error::last_os_error().to_string()); }
     let set = DeviceSet(set);
@@ -57,27 +88,73 @@ fn paths(guid: &Guid, identity: &str) -> Result<Vec<Vec<u16>>, String> {
         if required < 6 { continue; }
         let mut detail = vec![0u16; (required as usize).div_ceil(2)];
         unsafe { std::ptr::write_unaligned(detail.as_mut_ptr().cast::<u32>(), if size_of::<usize>() == 8 { 8 } else { 6 }); }
-        if unsafe { SetupDiGetDeviceInterfaceDetailW(set.0, &data, detail.as_mut_ptr().cast(), required, null_mut(), null_mut()) } == 0 {
+        let mut info: DeviceInfoData = unsafe { zeroed() };
+        info.size = size_of::<DeviceInfoData>() as u32;
+        if unsafe { SetupDiGetDeviceInterfaceDetailW(set.0, &data, detail.as_mut_ptr().cast(), required, null_mut(), (&mut info as *mut DeviceInfoData).cast()) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         // SP_DEVICE_INTERFACE_DETAIL_DATA_W.DevicePath begins at byte 4 on both architectures.
         let path = &detail[2..];
         let end = path.iter().position(|&c| c == 0).ok_or("Ruta USB inválida")?;
         if String::from_utf16_lossy(&path[..end]).to_ascii_lowercase().contains(identity) {
-            paths.push(path[..=end].to_vec());
+            paths.push((path[..=end].to_vec(), is_supernova(info.instance)));
         }
     }
     Ok(paths)
 }
 
 pub fn hid_paths() -> Result<Vec<Vec<u16>>, String> {
-    let guid = Guid { a: 0x4d1e55b2, b: 0xf16f, c: 0x11cf, d: [0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30] };
-    paths(&guid, "vid_0e8f&pid_1231&mi_02")
+    hid_paths_matching("vid_0e8f&pid_1231&mi_02")
 }
 
-pub struct TasollerUsb { file: Handle, interface: Handle, led_ready: bool }
+pub fn hid_paths_matching(identity: &str) -> Result<Vec<Vec<u16>>, String> {
+    let guid = Guid { a: 0x4d1e55b2, b: 0xf16f, c: 0x11cf, d: [0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30] };
+    paths(&guid, identity)
+}
 
-impl Drop for TasollerUsb {
+pub fn io4_hid_paths(supernova: bool) -> Result<Vec<Vec<u16>>, String> {
+    let guid = Guid { a: 0x4d1e55b2, b: 0xf16f, c: 0x11cf, d: [0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30] };
+    Ok(interface_paths(&guid, "vid_0ca3&pid_0021")?.into_iter()
+        .filter(|(_, snv)| *snv == supernova).map(|(path, _)| path).collect())
+}
+
+pub fn supernova_slider_paths() -> Result<Vec<String>, String> {
+    let guid = Guid { a: 0x86e0d1e0, b: 0x8089, c: 0x11d0, d: [0x9c,0xe4,0x08,0,0x3e,0x30,0x1f,0x73] };
+    Ok(interface_paths(&guid, "vid_0ca3&pid_0021&mi_02")?.into_iter().filter(|(_, snv)| *snv)
+        .map(|(path, _)| String::from_utf16_lossy(&path[..path.len()-1])).collect())
+}
+
+/// Enumerate physical controller identities without opening any input or serial handle.
+/// This remains usable while a game owns the controller's data interface.
+pub fn connected_controllers() -> Result<Vec<(u16, u16)>, String> {
+    let guid = Guid { a: 0x4d1e55b2, b: 0xf16f, c: 0x11cf, d: [0x88, 0xcb, 0, 0x11, 0x11, 0, 0, 0x30] };
+    let mut devices = Vec::new();
+    for (path, supernova) in interface_paths(&guid, "")? {
+        let name = String::from_utf16_lossy(&path).to_ascii_lowercase();
+        let id = if name.contains("vid_0ca3&pid_0021") && !supernova { (0x0ca3, 0x0021) }
+            else if (supernova && name.contains("vid_0ca3&pid_0021")) || name.contains("vid_0e8f&pid_1231") { (0x0e8f, 0x1231) }
+            else { continue; };
+        if !devices.contains(&id) { devices.push(id); }
+    }
+    Ok(devices)
+}
+
+pub enum TasollerUsb { WinUsb(TasollerWinUsb), Supernova(crate::supernova_serial::Slider) }
+impl TasollerUsb {
+    pub fn open() -> Result<Option<Self>, String> {
+        if !io4_hid_paths(true)?.is_empty() { return crate::supernova_serial::Slider::open().map(|s| Some(Self::Supernova(s))); }
+        TasollerWinUsb::open().map(|d| d.map(Self::WinUsb))
+    }
+    pub fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self { Self::WinUsb(d) => d.read(), Self::Supernova(d) => d.read() }
+    }
+    pub fn write_lights(&mut self, packet: &[u8;114]) -> Result<(), String> {
+        match self { Self::WinUsb(d) => d.write_lights(packet), Self::Supernova(d) => d.write_lights(packet) }
+    }
+}
+pub struct TasollerWinUsb { file: Handle, interface: Handle, led_ready: bool }
+
+impl Drop for TasollerWinUsb {
     fn drop(&mut self) {
         // Clear menu colors before releasing ownership to a game or exiting.
         if self.led_ready {
@@ -92,7 +169,7 @@ impl Drop for TasollerUsb {
     }
 }
 
-impl TasollerUsb {
+impl TasollerWinUsb {
     pub fn open() -> Result<Option<Self>, String> {
         let mut last_error = None;
         for path in paths(&GUID, "vid_0e8f&pid_1231&mi_00")? {

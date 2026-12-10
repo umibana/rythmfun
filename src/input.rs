@@ -71,6 +71,8 @@ fn gamepad_devices() -> Vec<ControllerBinding> {
     if let Ok(pads) = window().navigator().get_gamepads() {
         for p in pads.iter().filter_map(|p| p.dyn_into::<web_sys::Gamepad>().ok()) {
             if !p.connected() { continue; }
+            let id = p.id().to_ascii_lowercase();
+            if crate::backend::is_tauri() && id.contains("1ccf") && id.contains("101c") { continue; }
             let binding = ControllerBinding { id: format!("gamepad:{}", p.id()), name: p.id() };
             if !devices.contains(&binding) { devices.push(binding); }
         }
@@ -85,6 +87,11 @@ fn read_gamepads(vertical_home: bool) -> [bool; 4] {
     };
     for p in pads.iter() {
         let Ok(p) = p.dyn_into::<web_sys::Gamepad>() else { continue };
+        // IO4 advertises a gamepad collection but does not use the standard A/B layout.
+        // Native input owns it; otherwise one switch could also trigger gamepad Confirm.
+        let identity = p.id().to_ascii_lowercase();
+        if identity.contains("0ca3") && identity.contains("0021") { continue; }
+        if crate::backend::is_tauri() && identity.contains("1ccf") && identity.contains("101c") { continue; }
         let buttons = p.buttons();
         let btn = |i: u32| {
             buttons
@@ -92,6 +99,10 @@ fn read_gamepads(vertical_home: bool) -> [bool; 4] {
                 .dyn_into::<web_sys::GamepadButton>()
                 .is_ok_and(|b| b.pressed())
         };
+        if let Some(mapped) = crate::yuancon_navigation::state(&identity, btn) {
+            for i in 0..4 { s[i] |= mapped[i]; }
+            continue;
+        }
         let x = p.axes().get(0).as_f64().unwrap_or(0.0);
         s[0] |= btn(14) || x < -STICK_DEADZONE;
         s[1] |= btn(15) || x > STICK_DEADZONE;
@@ -116,6 +127,10 @@ pub struct HidInfo {
 
 #[wasm_bindgen(module = "/src/js/platform.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = toolbarAction)]
+    pub fn toolbar_action(action: &str) -> bool;
+    #[wasm_bindgen(js_name = settingsAction)]
+    pub fn settings_action(action: &str) -> bool;
     #[wasm_bindgen(catch, js_name = hidOpen)]
     async fn hid_open(ask: bool, on_report: &JsValue, on_action: &JsValue, on_device: &JsValue, on_status: &JsValue) -> Result<JsValue, JsValue>;
 }
@@ -123,6 +138,7 @@ extern "C" {
 /// Desktop uses native input. Browser dev uses granted Yuancon WebHID devices.
 /// `on_raw` gets every report as hex, for building profiles.
 pub async fn hid(ask: bool, on: impl Fn(Action) + 'static, on_raw: impl Fn(String) + 'static,
+    on_io4: impl Fn([bool; 8]) + 'static,
     on_device: impl Fn(Vec<HidInfo>) + 'static, on_status: impl Fn(String) + 'static,
 ) -> Result<Option<HidInfo>, String> {
     let on = Rc::new(on);
@@ -130,6 +146,9 @@ pub async fn hid(ask: bool, on: impl Fn(Action) + 'static, on_raw: impl Fn(Strin
     let prev = RefCell::new(HashMap::<(u16, u16, u8), Vec<u8>>::new());
     let cb = Closure::<dyn Fn(u16, u16, u8, js_sys::Uint8Array)>::new(move |vid, pid, rid, data: js_sys::Uint8Array| {
         let now = data.to_vec();
+        if (vid, pid) == (0x0ca3, 0x0021) {
+            if let Some(buttons) = crate::io4_report::ring_buttons(&now) { on_io4(buttons); }
+        }
         let mut prev = prev.borrow_mut();
         let last = prev.entry((vid, pid, rid)).or_default();
         if *last == now {
@@ -152,7 +171,7 @@ pub async fn hid(ask: bool, on: impl Fn(Action) + 'static, on_raw: impl Fn(Strin
         on_native(action);
     }).into_js_value();
     let device_cb = Closure::<dyn Fn(JsValue)>::new(move |device: JsValue| {
-        // Browser WebHID reports all devices; native WinUSB currently reports one.
+        // Native and browser backends both report every connected supported controller.
         let devices = serde_wasm_bindgen::from_value::<Vec<HidInfo>>(device.clone())
             .unwrap_or_else(|_| serde_wasm_bindgen::from_value::<Option<HidInfo>>(device).ok().flatten().into_iter().collect());
         on_device(devices);

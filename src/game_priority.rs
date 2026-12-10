@@ -6,6 +6,7 @@ pub fn order(bindings: &[Option<&str>], active: &[String]) -> Vec<usize> {
     preferred
 }
 
+/// Whether the (always-present) launch confirmation needs a controller mismatch warning.
 pub fn needs_confirmation(bindings: &[Option<&str>], active: &[String], selected: usize) -> bool {
     let matches = |binding: Option<&str>| binding.is_some_and(|id| active.iter().any(|a| a == id));
     bindings.iter().copied().any(matches) && !bindings.get(selected).copied().is_some_and(matches)

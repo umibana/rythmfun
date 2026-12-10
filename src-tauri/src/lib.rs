@@ -10,28 +10,83 @@ mod controller_binding;
 #[path = "../../src/wallpaper.rs"]
 mod wallpaper;
 
+#[path = "../../src/noron_display.rs"]
+mod noron_display;
+#[path = "../../src/io4_report.rs"]
+mod io4_report;
+
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
+mod controller_display;
+#[cfg(test)]
+#[path = "../../src/launch_dialog.rs"]
+mod launch_dialog;
+#[cfg(windows)]
 mod controller;
 #[cfg(windows)]
+mod yuancon;
+#[cfg(windows)]
 mod controller_profile;
+#[cfg(windows)]
+mod io4_profile;
+#[cfg(windows)]
+mod io4_hid;
+#[cfg(windows)]
+mod io4_controller;
 #[cfg(windows)]
 mod controller_usb;
 #[cfg(windows)]
 mod controller_hid;
+#[cfg(windows)]
+mod supernova_protocol;
+#[cfg(windows)]
+mod supernova_serial;
 mod activity;
+mod display_recovery;
+mod game_session;
+#[path = "../../src/game_audio.rs"]
+mod game_audio;
+#[cfg(windows)]
+mod audio_session;
 #[cfg(windows)]
 mod instance;
+#[cfg(windows)]
+mod noron_process;
 mod majdata;
 mod maimai;
+mod sonos;
+mod remote_control;
+mod remote_input;
 
 #[tauri::command]
-fn controller_snapshot(app: AppHandle) -> serde_json::Value {
+fn open_weather_source(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url("https://open-meteo.com/", None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn controller_snapshot(app: AppHandle, window: WebviewWindow) -> serde_json::Value {
     #[cfg(windows)]
-    { serde_json::to_value(app.state::<controller::Controller>().snapshot()).unwrap_or_default() }
+    {
+        let mut snapshot = app.state::<controller::Controller>().snapshot();
+        // Reuse the game/import reservation so no display change races with gameplay.
+        if let Some(_idle) = activity::APP_ACTIVITY.try_acquire() {
+            let profile = controller_display::select(snapshot.devices.iter().map(|d| (d.vendor_id, d.product_id)));
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                if let Some(name) = monitor.name() {
+                    app.state::<std::sync::Mutex<controller_display::State>>().lock().unwrap_or_else(|e| e.into_inner())
+                        .sync(profile, name, |p, device| win::set_controller_display(device, &p.mode()));
+                }
+            }
+        }
+        if let Some(error) = &app.state::<std::sync::Mutex<controller_display::State>>().lock().unwrap_or_else(|e| e.into_inner()).error {
+            snapshot.status.push_str(&format!(" · Pantalla: {error}"));
+        }
+        serde_json::to_value(snapshot).unwrap_or_default()
+    }
     #[cfg(not(windows))]
-    { let _ = app; serde_json::json!({ "device": null, "raw": [], "actions": [], "status": "Entrada nativa disponible en Windows" }) }
+    { let _ = (app, window); serde_json::json!({ "device": null, "raw": [], "actions": [], "status": "Entrada nativa disponible en Windows" }) }
 }
 
 /// Display mode for a game. Zero / `None` keeps the current value.
@@ -43,6 +98,36 @@ struct Display {
     height: u32,
     hz: u32,
     rotation: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct DisplayCheck { monitor: String, mode: String, compatible: bool, message: String, recovery_pending: bool }
+
+#[cfg(windows)]
+fn game_display(app: &AppHandle, game: &Game) -> Display {
+    let selected = app.state::<std::sync::Mutex<controller_display::State>>().lock().unwrap_or_else(|e| e.into_inner()).selected();
+    controller_display::launch_mode(game.display, selected.map(|(profile, _)| profile))
+}
+
+#[tauri::command]
+fn check_game_display(app: AppHandle, window: WebviewWindow, game: Game) -> Result<DisplayCheck, String> {
+    #[cfg(windows)]
+    {
+        let monitor = window.current_monitor().map_err(|e| e.to_string())?
+            .and_then(|m| m.name().cloned()).ok_or("No se pudo detectar el monitor. Conéctalo y reintenta.")?;
+        let desired = game_display(&app, &game);
+        let recovery_pending = config_file(&app, "display-changed")?.try_exists().map_err(|e| e.to_string())?;
+        let result = win::validate_display(&monitor, &desired);
+        let (width, height, orientation) = target_mode((0, 0, 0), &desired);
+        let mode = if desired == Display::default() { "Mantener modo actual".into() }
+            else { format!("{width} × {height} · {} Hz · {}", desired.hz, match orientation { 0 => "normal", 1 => "vertical", 2 => "horizontal invertido", _ => "vertical invertido" }) };
+        Ok(match result {
+            Ok(label) => DisplayCheck { monitor, mode: label, compatible: true, message: "Modo compatible".into(), recovery_pending },
+            Err(message) => DisplayCheck { monitor, mode, compatible: false, message, recovery_pending },
+        })
+    }
+    #[cfg(not(windows))]
+    { let _ = (app, window, game); Err("La comprobación de pantalla requiere Windows".into()) }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -57,6 +142,7 @@ struct Game {
     /// Where segatools reads the card number (`[aime] aimePath`); relative to the game folder.
     aime_path: String,
     display: Display,
+    audio: Option<game_audio::AudioSettings>,
     controller: Option<controller_binding::ControllerBinding>,
 }
 
@@ -82,11 +168,12 @@ struct Prefs {
     autostart: bool,
     always_on_top: bool,
     fullscreen: bool,
+    noron_display: noron_display::NoronDisplay,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { autostart: true, always_on_top: true, fullscreen: true }
+        Prefs { autostart: true, always_on_top: true, fullscreen: true, noron_display: Default::default() }
     }
 }
 
@@ -189,7 +276,8 @@ fn load_prefs(app: AppHandle) -> Prefs {
 }
 
 #[tauri::command]
-fn save_prefs(app: AppHandle, prefs: Prefs) -> Result<(), String> {
+fn save_prefs(app: AppHandle, mut prefs: Prefs) -> Result<(), String> {
+    prefs.noron_display = prefs.noron_display.normalized();
     write_json(&config_file(&app, "prefs.json")?, &prefs)?;
     apply_prefs(&app, prefs)
 }
@@ -237,46 +325,90 @@ fn run_script(path: &str, when: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn run_game(app: &AppHandle, game: &Game) -> Result<(), String> {
-    let _display = win::apply_display(&game.display, &config_file(app, "display-changed")?)?;
-    win::run_and_wait(&game.path, &app.state::<controller::Controller>().stop_requested)
+fn run_game(app: &AppHandle, game: &Game, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    win::run_and_wait(&game.path, &app.state::<controller::Controller>().stop_requested, stop)
 } // _display restores the mode here, even if the game failed to start.
 
 /// Dev on macOS/Linux: just open it, no waiting or display changes.
 #[cfg(not(windows))]
-fn run_game(app: &AppHandle, game: &Game) -> Result<(), String> {
+fn run_game(app: &AppHandle, game: &Game, _stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     app.opener().open_path(&game.path, None::<&str>).map_err(|e| e.to_string())
 }
 
 /// card → pre script → display mode → game (until its whole process tree exits) → restore display → post script.
-fn play(app: &AppHandle, game: &Game) -> Result<(), String> {
+fn play(app: &AppHandle, game: &Game, display_device: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     write_card(app, game)?;
     run_script(&game.pre, "antes")?;
-    let played = run_game(app, game);
+    #[cfg(windows)]
+    {
+        let ndx_connected = app.state::<controller::Controller>().snapshot().devices.iter()
+            .any(|device| device.vendor_id == 0x0ca3 && device.product_id == 0x0021);
+        if noron_process::required(game.controller.as_ref().map(|binding| binding.id.as_str()), ndx_connected) {
+            noron_process::close_configuration_app()?;
+        }
+    }
+    #[cfg(windows)]
+    let _display = win::apply_display_on(display_device.ok_or("No se pudo detectar el monitor del juego")?, &game_display(app, game), &config_file(app, "display-changed")?)?;
+    #[cfg(windows)]
+    let audio = audio_session::AudioSession::start(&app.path().app_local_data_dir().map_err(|e| e.to_string())?, &game.path,
+        game_audio::effective_audio(game.audio, &game.name, &game.path).base_percent)?;
+    #[cfg(not(windows))]
+    let _ = display_device;
+    let played = if stop.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) }
+        else { run_game(app, game, stop) };
+    #[cfg(windows)]
+    let restored = audio.map_or(Ok(()), audio_session::AudioSession::finish);
+    #[cfg(not(windows))]
+    let restored: Result<(), String> = Ok(());
     let post = run_script(&game.post, "después");
-    played.and(post)
+    played.and(restored).and(post)
 }
 
 /// Resolves when the game has exited, so the UI knows the launcher is back.
 #[tauri::command]
-async fn launch(app: AppHandle, window: WebviewWindow, game: Game) -> Result<(), String> {
+async fn launch(app: AppHandle, window: WebviewWindow, game: Game, force_display_recovery: Option<bool>) -> Result<(), String> {
     let activity = activity::APP_ACTIVITY
         .try_acquire()
         .ok_or_else(|| "Ya hay un juego o una importación en curso".to_string())?;
+    #[cfg(windows)]
+    let display_device = window.current_monitor().map_err(|e| e.to_string())?
+        .and_then(|m| m.name().cloned()).ok_or("No se pudo detectar el monitor. Conéctalo y reintenta.")?;
     let _ = window.set_always_on_top(false);
     let res = tauri::async_runtime::spawn_blocking(move || {
         // Keep the reservation in the blocking task even if its async caller is dropped.
         let _activity = activity;
+        if force_display_recovery.unwrap_or(false) {
+            display_recovery::override_pending(&config_file(&app, "display-changed")?)?;
+        }
+        let session = game_session::GAME_SESSIONS.start();
         #[cfg(windows)]
         let controller = app.state::<controller::Controller>();
         #[cfg(windows)]
         let _suspension = controller.suspend()?;
-        play(&app, &game)
+        #[cfg(windows)]
+        let device = Some(display_device.as_str());
+        #[cfg(not(windows))]
+        let device = None;
+        play(&app, &game, device, &session.stop)
     }).await.map_err(|e| e.to_string()).and_then(|r| r);
     let _ = window.set_always_on_top(load_prefs_file(window.app_handle()).always_on_top);
     let _ = window.set_focus();
     res
+}
+
+#[tauri::command]
+fn stop_game() -> Result<(), String> {
+    if game_session::GAME_SESSIONS.request_stop() { Ok(()) }
+    else { Err("No hay un juego en ejecución".into()) }
+}
+
+#[tauri::command]
+fn override_display_recovery(app: AppHandle) -> Result<Option<String>, String> {
+    let _activity = activity::APP_ACTIVITY.try_acquire()
+        .ok_or("Espera a que termine el juego o la importación antes de cambiar la recuperación de pantalla")?;
+    display_recovery::override_pending(&config_file(&app, "display-changed")?)
+        .map(|backup| backup.map(|path| path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -303,13 +435,20 @@ pub fn run() {
         }
     };
     tauri::Builder::default()
+        .manage(remote_control::RemoteControl::default())
         .manage(maimai::ExportState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .setup(|app| {
+            if let Err(error) = app.state::<remote_control::RemoteControl>().initialize(config_file(app.handle(), "remote-control.json")?) {
+                eprintln!("Control desde el teléfono: {error}");
+            }
+            app.manage(std::sync::Arc::new(std::sync::Mutex::new(sonos::SonosState::with_cache(app.path().app_config_dir()?.join("sonos-devices.json")))));
             #[cfg(windows)]
             app.manage(controller::Controller::new()?);
+            #[cfg(windows)]
+            app.manage(std::sync::Mutex::new(controller_display::State::default()));
             // A crash mid-game leaves the game's display mode on; undo it.
             #[cfg(windows)]
             win::restore_display(&config_file(app.handle(), "display-changed")?);
@@ -319,7 +458,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            remote_control::remote_control_status,
+            remote_control::remote_control_start,
+            remote_control::remote_control_stop,
+            sonos::sonos_snapshot,
+            sonos::sonos_control,
             controller_snapshot,
+            check_game_display,
+            open_weather_source,
             load_games,
             save_games,
             load_cards,
@@ -329,6 +475,8 @@ pub fn run() {
             load_wallpaper,
             save_wallpaper,
             launch,
+            stop_game,
+            override_display_recovery,
             pick_game_path,
             majdata::majdata_inventory,
             majdata::import_majdata,

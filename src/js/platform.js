@@ -2,6 +2,69 @@
 // Filter by vendor only: the 0xFF71 collection yuancon.app uses carries config replies, not buttons.
 const FILTERS = [{ vendorId: 0x5f73 }];
 
+// Back from the carousel enters this toolbar; confirm activates only its focused control.
+export function toolbarAction(action) {
+  if (action === 'back') { document.activeElement?.blur?.(); return false; }
+  const controls = [...document.querySelectorAll('.bar button, .sonos-controls button')]
+    .filter(el => !el.disabled && el.getClientRects().length);
+  if (!controls.length) return true;
+  const current = document.activeElement;
+  const index = controls.indexOf(current);
+  if (action === 'enter') {
+    const selected = document.querySelector('.bar .tab.current');
+    (controls.includes(selected) ? selected : controls[0]).focus();
+  } else if (action === 'left' || action === 'right') {
+    const next = index < 0 ? 0 : (index + (action === 'right' ? 1 : -1) + controls.length) % controls.length;
+    controls[next].focus();
+  } else if (action === 'confirm' && index >= 0) { current.click(); }
+  return true;
+}
+
+// Four cabinet actions also operate Settings, without requiring a mouse.
+export function settingsAction(action) {
+  const controls = [...document.querySelectorAll('.settings button, .settings input:not([type="hidden"]), .settings select, .settings summary, .settings a[href]')]
+    .filter(el => !el.disabled && el.getClientRects().length);
+  const current = document.activeElement;
+  const index = controls.indexOf(current);
+  if (current?.dataset?.controllerEditing === 'true') {
+    if (action === 'back' || action === 'confirm') {
+      delete current.dataset.controllerEditing;
+      return true;
+    }
+    if (action === 'left' || action === 'right') {
+      const step = Number(current.step) || 1;
+      const min = current.min === '' ? -Infinity : Number(current.min);
+      const max = current.max === '' ? Infinity : Number(current.max);
+      current.value = String(Math.max(min, Math.min(max, Number(current.value) + (action === 'right' ? step : -step))));
+      current.dispatchEvent(new Event('input', { bubbles: true }));
+      current.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+  }
+  if (action === 'back') {
+    const editorBack = document.querySelector?.('.settings .game-editor-back');
+    if (editorBack && !editorBack.disabled && editorBack.getClientRects().length) {
+      editorBack.click();
+      return true;
+    }
+    current?.blur?.();
+    return false;
+  }
+  if (!controls.length) return true;
+  if (action === 'left' || action === 'right' || index < 0) {
+    const next = index < 0 ? 0 : (index + (action === 'right' ? 1 : -1) + controls.length) % controls.length;
+    controls[next].focus();
+    controls[next].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  } else if (action === 'confirm') {
+    if (current.type === 'range' || current.type === 'number') current.dataset.controllerEditing = 'true';
+    else if (current.tagName === 'SELECT') {
+      current.selectedIndex = (current.selectedIndex + 1) % current.options.length;
+      current.dispatchEvent(new Event('change', { bubbles: true }));
+    } else current.click();
+  }
+  return true;
+}
+
 let report = null; // latest callback; reports from replugged devices go here too
 let deviceChanged = null;
 let statusChanged = null;
@@ -18,11 +81,11 @@ async function pollNative() {
   try {
     const snapshot = await window.__TAURI__.core.invoke("controller_snapshot");
     nativeDevice = snapshot.device;
-    nativeCallbacks.device?.(snapshot.device);
+    nativeCallbacks.device?.(snapshot.devices ?? snapshot.device);
     nativeCallbacks.status?.(snapshot.status);
-    if (snapshot.device && snapshot.raw.length) {
-      nativeCallbacks.report(snapshot.device.vendorId, snapshot.device.productId, 0,
-        new Uint8Array(snapshot.raw));
+    for (const entry of snapshot.reports ?? (snapshot.device ? [{ device: snapshot.device, raw: snapshot.raw }] : [])) {
+      if (entry.raw.length) nativeCallbacks.report(entry.device.vendorId, entry.device.productId, 0,
+        new Uint8Array(entry.raw));
     }
     for (const action of snapshot.actions) nativeCallbacks.action?.(action);
     return snapshot.device;

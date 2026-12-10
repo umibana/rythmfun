@@ -1,0 +1,15 @@
+{
+  "device": "Yuancon SDVX Lite",
+  "vendor_id": "1CCF",
+  "product_id": "101C",
+  "interface": "MI_03 Col01",
+  "button_number_base": 1,
+  "left": 1,
+  "right": 4,
+  "down": 2,
+  "up": 3,
+  "confirm": 9,
+  "submonitor": 10,
+  "verified_presses_per_navigation_button": 3,
+  "rhythmfun_integration": "Integrated in standalone executable; three unit tests passed; desktop configuration verified"
+}

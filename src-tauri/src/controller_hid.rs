@@ -22,9 +22,24 @@ extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
 }
 
-pub struct TasollerHid { file: Handle, event: Handle }
-
+pub enum TasollerHid { Legacy(LegacyHid), Supernova(crate::io4_hid::Io4Hid) }
 impl TasollerHid {
+    pub fn open() -> Result<Option<Self>, String> {
+        if let Some(hid) = crate::io4_hid::Io4Hid::open_supernova()? { return Ok(Some(Self::Supernova(hid))); }
+        LegacyHid::open().map(|d| d.map(Self::Legacy))
+    }
+    pub fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Legacy(d) => d.read(),
+            Self::Supernova(d) => Ok(d.read()?.and_then(|r| crate::supernova_protocol::fn_buttons(&r)).map(|buttons| {
+                let mut packet = vec![0;65]; packet[1..4].copy_from_slice(b"DBT"); packet[4] = buttons; packet
+            })),
+        }
+    }
+}
+pub struct LegacyHid { file: Handle, event: Handle }
+
+impl LegacyHid {
     pub fn open() -> Result<Option<Self>, String> {
         for path in hid_paths()? {
             let file = unsafe { CreateFileW(path.as_ptr(), 0xc0000000, 3, null_mut(), 3, 0x40000000, null_mut()) };
@@ -79,7 +94,7 @@ impl TasollerHid {
     }
 }
 
-impl Drop for TasollerHid {
+impl Drop for LegacyHid {
     fn drop(&mut self) {
         let _ = self.stream(false);
         unsafe { CloseHandle(self.event); CloseHandle(self.file); }

@@ -1,0 +1,38 @@
+[
+  {
+    "method": "WriteFile",
+    "pulse": 1,
+    "accepted": false,
+    "error": 31
+  },
+  {
+    "method": "WriteFile",
+    "pulse": 2,
+    "accepted": false,
+    "error": 31
+  },
+  {
+    "method": "WriteFile",
+    "pulse": 3,
+    "accepted": false,
+    "error": 31
+  },
+  {
+    "method": "HID control",
+    "pulse": 1,
+    "accepted": false,
+    "error": 31
+  },
+  {
+    "method": "HID control",
+    "pulse": 2,
+    "accepted": false,
+    "error": 31
+  },
+  {
+    "method": "HID control",
+    "pulse": 3,
+    "accepted": false,
+    "error": 31
+  }
+]
